@@ -1,0 +1,1864 @@
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts
+index a2515c815862..7ecccc43c0e8 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts
+@@ -41,7 +41,8 @@ import type {
+   BulkCreateRulesResult,
+   PreparedRule,
+ } from './types';
+-import { prepareRule } from './utils';
++import { enrichRule, finalizeRule, type EnrichedRule } from './utils';
++import { bulkValidateActions } from '../../../../rules_client/lib';
+ import { invalidateKeys, type ApiKeyEntry } from '../common_utils/invalidate_keys';
+ import { logRuleChanges } from '../common_utils/log_rule_changes';
+ import { reportRuleCreatedEvent } from '../common_utils/event_based_telemetry';
+@@ -80,7 +81,6 @@ export async function bulkCreateRules<Params extends RuleParams = never>(
+ 
+   const username = await context.getUserName();
+   const profileUid = await context.getProfileUid();
+-  const actionsClient = await context.getActionsClient();
+   const successfulIds: string[] = [];
+   const errors: BulkOperationError[] = [];
+ 
+@@ -117,7 +117,6 @@ export async function bulkCreateRules<Params extends RuleParams = never>(
+       context,
+       username,
+       profileUid,
+-      actionsClient,
+       batch,
+       changeTracking,
+       strict: exitEarlyOnError,
+@@ -259,7 +258,6 @@ interface RunBatchArgs<Params extends RuleParams> {
+   context: RulesClientContext;
+   username: string | null;
+   profileUid: string | null;
+-  actionsClient: Awaited<ReturnType<RulesClientContext['getActionsClient']>>;
+   batch: Array<{ id: string; rule: BulkCreateRulesItem<Params> }>;
+   changeTracking?: RuleChangeTracking;
+   strict?: boolean;
+@@ -269,7 +267,6 @@ async function runBatch<Params extends RuleParams>({
+   context,
+   username,
+   profileUid,
+-  actionsClient,
+   batch,
+   changeTracking,
+   strict = false,
+@@ -283,22 +280,70 @@ async function runBatch<Params extends RuleParams>({
+   const invalidKeys: ApiKeyEntry[] = [];
+   const errors: BulkOperationError[] = [];
+ 
+-  // Phase B1: per-rule prepare (high latency validation + API key generation).
+-  await withSpan({ name: 'bulkCreateRules.runBatch.pMap.prepareRule', type: 'rules' }, () =>
++  // Phase B1a: enrich + params authz (no connector IO).
++  const enrichedById = new Map<string, EnrichedRule<Params>>();
++  await withSpan({ name: 'bulkCreateRules.runBatch.pMap.enrichRule', type: 'rules' }, () =>
+     pMap(
+       batch,
+       async ({ id, rule }) => {
+-        const { prepared, error } = await prepareRule({
++        const { enriched, error } = await enrichRule({ context, id, rule });
++        if (enriched) enrichedById.set(id, enriched);
++        else if (error) errors.push(error);
++      },
++      { concurrency: API_KEY_GENERATE_CONCURRENCY }
++    )
++  );
++
++  // Phase B1b: one union connector fetch + in-memory validate for survivors.
++  const survivors = [...enrichedById.values()];
++  let connectors = new Map();
++  if (survivors.length > 0) {
++    const { errors: validateErrors, connectors: fetched } = await withSpan(
++      { name: 'bulkCreateRules.runBatch.bulkValidateActions', type: 'rules' },
++      () =>
++        bulkValidateActions(
++          context,
++          survivors.map((s) => ({
++            ruleType: s.ruleType,
++            data: s.data,
++            rule: { consumer: s.data.consumer, producer: s.ruleType.producer },
++            allowMissingConnectorSecrets: s.allowMissingConnectorSecrets,
++          }))
++        )
++    );
++    connectors = fetched;
++    survivors.forEach((s, i) => {
++      const err = validateErrors[i];
++      if (err) {
++        enrichedById.delete(s.id);
++        errors.push({
++          message: err.message,
++          status: (err as { output?: { statusCode?: number } }).output?.statusCode,
++          rule: { id: s.id, name: s.data.name ?? 'n/a' },
++        });
++      }
++    });
++  }
++
++  if (strict && errors.length > 0) {
++    return { successfulIds: [], errors };
++  }
++
++  // Phase B1c: API keys + extract refs for validate survivors.
++  await withSpan({ name: 'bulkCreateRules.runBatch.pMap.finalizeRule', type: 'rules' }, () =>
++    pMap(
++      [...enrichedById.values()],
++      async (enriched) => {
++        const { prepared, error } = await finalizeRule({
+           context,
+-          actionsClient,
+           username,
+           profileUid,
+-          id,
+-          rule,
++          enriched,
++          connectors,
+           apiKeys,
+           invalidKeys,
+         });
+-        if (prepared) preparedRules.set(id, prepared);
++        if (prepared) preparedRules.set(enriched.id, prepared);
+         else if (error) errors.push(error);
+       },
+       { concurrency: API_KEY_GENERATE_CONCURRENCY }
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/utils.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/utils.ts
+index bcbbfa80758e..7ffaaad759d8 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/utils.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/utils.ts
+@@ -7,7 +7,6 @@
+ 
+ import Semver from 'semver';
+ 
+-import { validateAndAuthorizeSystemActions } from '../../../../lib/validate_authorize_system_actions';
+ import {
+   validateRuleTypeParams,
+   authorizeRuleTypeParams,
+@@ -19,24 +18,39 @@ import {
+   addGeneratedActionValues,
+   createNewAPIKeySet,
+   extractReferences,
+-  validateActions,
+ } from '../../../../rules_client/lib';
++import type { Connectors } from '../../../../rules_client/lib';
++import type { UntypedNormalizedRuleType } from '../../../../rule_type_registry';
+ import { apiKeyAsRuleDomainProperties } from '../../../../rules_client/common';
+-import type { BulkOperationError } from '../../../../rules_client/types';
++import type {
++  BulkOperationError,
++  NormalizedAlertActionWithGeneratedValues,
++} from '../../../../rules_client/types';
+ import type { RuleParams } from '../../types';
+ import { transformRuleDomainToRuleAttributes } from '../../transforms';
++import type { CreateRuleData } from '../create/types';
+ import type { PreparedRule, PrepareRuleArgs } from './types';
+ 
+-export const prepareRule = async <Params extends RuleParams>({
++export interface EnrichedRule<Params extends RuleParams = never> {
++  id: string;
++  rule: PrepareRuleArgs<Params>['rule'];
++  data: CreateRuleData<Params> & {
++    actions: CreateRuleData<Params>['actions'];
++    systemActions: CreateRuleData<Params>['systemActions'];
++  };
++  ruleType: UntypedNormalizedRuleType;
++  validatedRuleTypeParams: ReturnType<typeof validateRuleTypeParams>;
++  allowMissingConnectorSecrets?: boolean;
++}
++
++export const enrichRule = async <Params extends RuleParams>({
+   context,
+-  actionsClient,
+-  username,
+-  profileUid,
+   id,
+   rule,
+-  apiKeys,
+-  invalidKeys,
+-}: PrepareRuleArgs<Params>): Promise<{ prepared?: PreparedRule; error?: BulkOperationError }> => {
++}: Pick<PrepareRuleArgs<Params>, 'context' | 'id' | 'rule'>): Promise<{
++  enriched?: EnrichedRule<Params>;
++  error?: BulkOperationError;
++}> => {
+   const { allowMissingConnectorSecrets } = rule;
+ 
+   try {
+@@ -53,15 +67,47 @@ export const prepareRule = async <Params extends RuleParams>({
+       request: context.request,
+     });
+ 
+-    await validateActions(context, ruleType, data, allowMissingConnectorSecrets);
+-    await validateAndAuthorizeSystemActions({
+-      actionsClient,
+-      actionsAuthorization: context.actionsAuthorization,
+-      connectorAdapterRegistry: context.connectorAdapterRegistry,
+-      systemActions: data.systemActions ?? [],
+-      rule: { consumer: data.consumer, producer: ruleType.producer },
+-    });
++    return {
++      enriched: {
++        id,
++        rule,
++        data,
++        ruleType,
++        validatedRuleTypeParams,
++        allowMissingConnectorSecrets,
++      },
++    };
++  } catch (err) {
++    return {
++      error: {
++        message: err.message,
++        status: err.output?.statusCode,
++        rule: { id, name: rule.data?.name ?? 'n/a' },
++      },
++    };
++  }
++};
+ 
++export const finalizeRule = async <Params extends RuleParams>({
++  context,
++  username,
++  profileUid,
++  enriched,
++  connectors,
++  apiKeys,
++  invalidKeys,
++}: {
++  context: PrepareRuleArgs<Params>['context'];
++  username: string | null;
++  profileUid: string | null;
++  enriched: EnrichedRule<Params>;
++  connectors: Connectors;
++  apiKeys: PrepareRuleArgs<Params>['apiKeys'];
++  invalidKeys: PrepareRuleArgs<Params>['invalidKeys'];
++}): Promise<{ prepared?: PreparedRule; error?: BulkOperationError }> => {
++  const { id, rule, data, ruleType, validatedRuleTypeParams } = enriched;
++
++  try {
+     let apiKeyProps:
+       | ReturnType<typeof apiKeyAsRuleDomainProperties>
+       | Awaited<ReturnType<typeof createNewAPIKeySet>> = apiKeyAsRuleDomainProperties(
+@@ -94,7 +140,14 @@ export const prepareRule = async <Params extends RuleParams>({
+       params: updatedParams,
+       actions: actionsWithRefs,
+       artifacts: artifactsWithRefs,
+-    } = await extractReferences(context, ruleType, allActions, validatedRuleTypeParams, artifacts);
++    } = await extractReferences(
++      context,
++      ruleType,
++      allActions as NormalizedAlertActionWithGeneratedValues[],
++      validatedRuleTypeParams,
++      artifacts,
++      connectors
++    );
+ 
+     const createTime = Date.now();
+     const lastRunTimestamp = new Date();
+@@ -155,11 +208,12 @@ export const prepareRule = async <Params extends RuleParams>({
+       invalidKeys.push(orphaned);
+       apiKeys.delete(id);
+     }
+-    const error = {
+-      message: err.message,
+-      status: err.output?.statusCode,
+-      rule: { id, name: rule.data?.name ?? 'n/a' },
++    return {
++      error: {
++        message: err.message,
++        status: err.output?.statusCode,
++        rule: { id, name: rule.data?.name ?? 'n/a' },
++      },
+     };
+-    return { error };
+   }
+ };
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts
+index 47d8b3c40508..77afb3b12f2d 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts
+@@ -45,7 +45,14 @@ import type {
+   Pending,
+   PreparedUpdate,
+ } from './types';
+-import { loadPending, prepareUpdate, updateTaskSchedules } from './utils';
++import {
++  enrichUpdate,
++  finalizeUpdate,
++  loadPending,
++  updateTaskSchedules,
++  type EnrichedUpdate,
++} from './utils';
++import { bulkValidateActions } from '../../../../rules_client/lib';
+ 
+ export async function bulkUpdateRules<Params extends RuleParams = never>(
+   context: RulesClientContext,
+@@ -81,7 +88,6 @@ export async function bulkUpdateRules<Params extends RuleParams = never>(
+ 
+   const username = await context.getUserName();
+   const profileUid = await context.getProfileUid();
+-  const actionsClient = await context.getActionsClient();
+   const successfulIds: string[] = [];
+   const errors: BulkOperationError[] = [];
+ 
+@@ -96,7 +102,6 @@ export async function bulkUpdateRules<Params extends RuleParams = never>(
+       context,
+       username,
+       profileUid,
+-      actionsClient,
+       batch,
+       changeTracking,
+       allowMissingConnectorSecrets,
+@@ -124,7 +129,6 @@ interface RunBatchArgs<Params extends RuleParams> {
+   context: RulesClientContext;
+   username: string | null;
+   profileUid: string | null;
+-  actionsClient: Awaited<ReturnType<RulesClientContext['getActionsClient']>>;
+   batch: Array<BulkUpdateRulesItem<Params>>;
+   changeTracking?: RuleChangeTracking;
+   allowMissingConnectorSecrets?: boolean;
+@@ -135,7 +139,6 @@ async function runBatch<Params extends RuleParams>({
+   context,
+   username,
+   profileUid,
+-  actionsClient,
+   batch,
+   changeTracking,
+   allowMissingConnectorSecrets,
+@@ -239,7 +242,6 @@ async function runBatch<Params extends RuleParams>({
+     context,
+     username,
+     profileUid,
+-    actionsClient,
+     byId,
+     pending: toPrepare,
+     changeTracking,
+@@ -261,7 +263,6 @@ interface WriteWithRetryArgs<Params extends RuleParams> {
+   context: RulesClientContext;
+   username: string | null;
+   profileUid: string | null;
+-  actionsClient: Awaited<ReturnType<RulesClientContext['getActionsClient']>>;
+   byId: Map<string, BulkUpdateRulesItem<Params>>;
+   pending: Array<Pending<Params>>;
+   changeTracking?: RuleChangeTracking;
+@@ -274,7 +275,6 @@ async function writeWithRetry<Params extends RuleParams>({
+   context,
+   username,
+   profileUid,
+-  actionsClient,
+   byId,
+   pending,
+   changeTracking,
+@@ -293,7 +293,6 @@ async function writeWithRetry<Params extends RuleParams>({
+       context,
+       username,
+       profileUid,
+-      actionsClient,
+       pending: remaining,
+       changeTracking,
+       allowMissingConnectorSecrets,
+@@ -330,7 +329,6 @@ interface PutAttemptArgs<Params extends RuleParams> {
+   context: RulesClientContext;
+   username: string | null;
+   profileUid: string | null;
+-  actionsClient: Awaited<ReturnType<RulesClientContext['getActionsClient']>>;
+   pending: Array<Pending<Params>>;
+   changeTracking?: RuleChangeTracking;
+   allowMissingConnectorSecrets?: boolean;
+@@ -350,7 +348,6 @@ async function putAttempt<Params extends RuleParams>({
+   context,
+   username,
+   profileUid,
+-  actionsClient,
+   pending,
+   changeTracking,
+   allowMissingConnectorSecrets,
+@@ -362,9 +359,11 @@ async function putAttempt<Params extends RuleParams>({
+   const invalidKeys: ApiKeyEntry[] = [];
+   const errors: BulkOperationError[] = [];
+ 
++  // Phase 1: enrich + params authz (no connector IO).
++  const enrichedById = new Map<string, EnrichedUpdate<Params>>();
+   await withSpan(
+     {
+-      name: 'bulkUpdateRules.putAttempt.pMap.prepareUpdate',
++      name: 'bulkUpdateRules.putAttempt.pMap.enrichUpdate',
+       type: 'rules',
+       labels: { count: String(pending.length) },
+     },
+@@ -372,18 +371,73 @@ async function putAttempt<Params extends RuleParams>({
+       pMap(
+         pending,
+         async ({ item, original }) => {
+-          const { prepared, error } = await prepareUpdate({
++          const { enriched, error } = await enrichUpdate({ context, item, original });
++          if (enriched) enrichedById.set(item.id, enriched);
++          else if (error) errors.push(error);
++        },
++        { concurrency: API_KEY_GENERATE_CONCURRENCY }
++      )
++  );
++
++  // Phase 2: one union connector fetch + in-memory validate.
++  const survivors = [...enrichedById.values()];
++  let connectors = new Map();
++  if (survivors.length > 0) {
++    const { errors: validateErrors, connectors: fetched } = await withSpan(
++      { name: 'bulkUpdateRules.putAttempt.bulkValidateActions', type: 'rules' },
++      () =>
++        bulkValidateActions(
++          context,
++          survivors.map((s) => ({
++            ruleType: s.ruleType,
++            data: s.data,
++            rule: {
++              consumer: s.original.attributes.consumer,
++              producer: s.ruleType.producer,
++            },
++            allowMissingConnectorSecrets,
++          }))
++        )
++    );
++    connectors = fetched;
++    survivors.forEach((s, i) => {
++      const err = validateErrors[i];
++      if (err) {
++        enrichedById.delete(s.item.id);
++        errors.push({
++          message: err.message,
++          status: (err as { output?: { statusCode?: number } }).output?.statusCode,
++          rule: { id: s.item.id, name: s.name },
++        });
++      }
++    });
++  }
++
++  if (abortOnPrepareError && errors.length > 0) {
++    return { successfulIds: [], errors, conflicts: [], conflictErrors: [], aborted: true };
++  }
++
++  // Phase 3: schedule checks + API keys + extract refs.
++  await withSpan(
++    {
++      name: 'bulkUpdateRules.putAttempt.pMap.finalizeUpdate',
++      type: 'rules',
++      labels: { count: String(enrichedById.size) },
++    },
++    () =>
++      pMap(
++        [...enrichedById.values()],
++        async (enriched) => {
++          const { prepared, error } = await finalizeUpdate({
+             context,
+-            actionsClient,
+             username,
+             profileUid,
+-            item,
+-            original,
+-            allowMissingConnectorSecrets,
++            enriched,
++            connectors,
+             apiKeys,
+             invalidKeys,
+           });
+-          if (prepared) preparedRules.set(item.id, prepared);
++          if (prepared) preparedRules.set(enriched.item.id, prepared);
+           else if (error) errors.push(error);
+         },
+         { concurrency: API_KEY_GENERATE_CONCURRENCY }
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.test.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.test.ts
+index ee44f9ba192e..41debd169b8c 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.test.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.test.ts
+@@ -9,7 +9,7 @@ import type { SavedObject } from '@kbn/core/server';
+ import { RULE_SAVED_OBJECT_TYPE } from '../../../../saved_objects';
+ import type { BulkOperationError, RulesClientContext } from '../../../../rules_client/types';
+ import type { RawRule } from '../../../../types';
+-import { loadPending, loadRulesByIds, prepareUpdate, updateTaskSchedules } from './utils';
++import { enrichUpdate, loadPending, loadRulesByIds, updateTaskSchedules } from './utils';
+ import type { PreparedUpdate } from './types';
+ 
+ const so = (id: string): SavedObject<RawRule> =>
+@@ -179,24 +179,19 @@ describe('bulkUpdate utils', () => {
+     });
+   });
+ 
+-  describe('prepareUpdate', () => {
++  describe('enrichUpdate', () => {
+     it('returns a per-item error when update data fails schema validation', async () => {
+       const context = {
+         ruleTypeRegistry: { ensureRuleTypeEnabled: jest.fn(), get: jest.fn() },
+       } as unknown as RulesClientContext;
+ 
+-      const { prepared, error } = await prepareUpdate({
++      const { enriched, error } = await enrichUpdate({
+         context,
+-        actionsClient: {} as never,
+-        username: 'elastic',
+-        profileUid: null,
+         item: { id: 'id-1', data: { name: 'broken' } as never },
+         original: so('id-1'),
+-        apiKeys: new Map(),
+-        invalidKeys: [],
+       });
+ 
+-      expect(prepared).toBeUndefined();
++      expect(enriched).toBeUndefined();
+       expect(error).toEqual(
+         expect.objectContaining({
+           status: 400,
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.ts
+index c8d4f3bd0476..1210b3a63fc5 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/utils.ts
+@@ -16,7 +16,6 @@ import {
+   authorizeRuleTypeParams,
+   getRuleNotifyWhenType,
+ } from '../../../../lib';
+-import { validateAndAuthorizeSystemActions } from '../../../../lib/validate_authorize_system_actions';
+ import { getMappedParams, API_KEY_ATTRIBUTES_TO_STRIP } from '../../../../rules_client/common';
+ import type {
+   BulkOperationError,
+@@ -29,13 +28,15 @@ import {
+   extractReferences,
+   incrementRevision,
+   updateMetaAttributes,
+-  validateActions,
+   migrateLegacyLastRunOutcomeMsg,
+ } from '../../../../rules_client/lib';
++import type { Connectors } from '../../../../rules_client/lib';
++import type { UntypedNormalizedRuleType } from '../../../../rule_type_registry';
+ import { RULE_SAVED_OBJECT_TYPE } from '../../../../saved_objects';
+ import type { RawRule } from '../../../../types';
+ import type { RuleParams } from '../../types';
+ import { updateRuleDataSchema } from '../update/schemas';
++import type { UpdateRuleData } from '../update/types';
+ import type { ApiKeyEntry } from '../common_utils/invalidate_keys';
+ import type { BulkUpdateRulesItem, Pending, PreparedUpdate } from './types';
+ 
+@@ -79,27 +80,24 @@ export const loadRulesByIds = async (
+   return loaded;
+ };
+ 
+-export const prepareUpdate = async <Params extends RuleParams>({
++export interface EnrichedUpdate<Params extends RuleParams = never> {
++  item: BulkUpdateRulesItem<Params>;
++  original: SavedObject<RawRule>;
++  data: UpdateRuleData<Params>;
++  ruleType: UntypedNormalizedRuleType;
++  validatedRuleTypeParams: ReturnType<typeof validateRuleTypeParams>;
++  name: string;
++}
++
++export const enrichUpdate = async <Params extends RuleParams>({
+   context,
+-  actionsClient,
+-  username,
+-  profileUid,
+   item,
+   original,
+-  allowMissingConnectorSecrets,
+-  apiKeys,
+-  invalidKeys,
+ }: {
+   context: RulesClientContext;
+-  actionsClient: Awaited<ReturnType<RulesClientContext['getActionsClient']>>;
+-  username: string | null;
+-  profileUid: string | null;
+   item: BulkUpdateRulesItem<Params>;
+   original: SavedObject<RawRule>;
+-  allowMissingConnectorSecrets?: boolean;
+-  apiKeys: Map<string, ApiKeyEntry>;
+-  invalidKeys: ApiKeyEntry[];
+-}): Promise<{ prepared?: PreparedUpdate; error?: BulkOperationError }> => {
++}): Promise<{ enriched?: EnrichedUpdate<Params>; error?: BulkOperationError }> => {
+   const { id, data: initialData } = item;
+   const originalRule = original.attributes;
+   const name = initialData.name ?? originalRule.name ?? 'n/a';
+@@ -130,15 +128,44 @@ export const prepareUpdate = async <Params extends RuleParams>({
+       request: context.request,
+       previousParams: originalRule.params,
+     });
+-    await validateActions(context, ruleType, data, allowMissingConnectorSecrets);
+-    await validateAndAuthorizeSystemActions({
+-      actionsClient,
+-      actionsAuthorization: context.actionsAuthorization,
+-      connectorAdapterRegistry: context.connectorAdapterRegistry,
+-      systemActions: data.systemActions,
+-      rule: { consumer: originalRule.consumer, producer: ruleType.producer },
+-    });
+ 
++    return {
++      enriched: { item, original, data, ruleType, validatedRuleTypeParams, name },
++    };
++  } catch (err) {
++    return {
++      error: {
++        message: err.message,
++        status: err.output?.statusCode,
++        rule: { id, name },
++      },
++    };
++  }
++};
++
++export const finalizeUpdate = async <Params extends RuleParams>({
++  context,
++  username,
++  profileUid,
++  enriched,
++  connectors,
++  apiKeys,
++  invalidKeys,
++}: {
++  context: RulesClientContext;
++  username: string | null;
++  profileUid: string | null;
++  enriched: EnrichedUpdate<Params>;
++  connectors: Connectors;
++  apiKeys: Map<string, ApiKeyEntry>;
++  invalidKeys: ApiKeyEntry[];
++}): Promise<{ prepared?: PreparedUpdate; error?: BulkOperationError }> => {
++  const { item, original, data, ruleType, validatedRuleTypeParams, name } = enriched;
++  const { id } = item;
++  const originalRule = original.attributes;
++
++  try {
++    // Schedule checks run after validate, matching prior prepareUpdate order.
+     const intervalInMs = parseDuration(data.schedule.interval);
+     if (
+       intervalInMs < context.minimumScheduleIntervalInMs &&
+@@ -169,7 +196,8 @@ export const prepareUpdate = async <Params extends RuleParams>({
+       ruleType,
+       allActions as NormalizedAlertActionWithGeneratedValues[],
+       validatedRuleTypeParams,
+-      artifacts
++      artifacts,
++      connectors
+     );
+ 
+     const revision = incrementRevision<Params>({
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/create/create_rule.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/create/create_rule.ts
+index ae76735ba693..c0f813d0aa80 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/create/create_rule.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/create/create_rule.ts
+@@ -11,7 +11,6 @@ import { SavedObjectsUtils } from '@kbn/core/server';
+ import { withSpan } from '@kbn/apm-utils';
+ import type { RuleChangeTracking } from '@kbn/alerting-types';
+ import { RuleChangeTrackingAction } from '@kbn/alerting-types';
+-import { validateAndAuthorizeSystemActions } from '../../../../lib/validate_authorize_system_actions';
+ import { RULE_SAVED_OBJECT_TYPE } from '../../../../saved_objects';
+ import { parseDuration, getRuleCircuitBreakerErrorMessage } from '../../../../../common';
+ import { WriteOperations, AlertingAuthorizationEntity } from '../../../../authorization';
+@@ -24,7 +23,7 @@ import {
+ import { getRuleExecutionStatusPending } from '../../../../lib/rule_execution_status';
+ import {
+   extractReferences,
+-  validateActions,
++  bulkValidateActions,
+   addGeneratedActionValues,
+ } from '../../../../rules_client/lib';
+ import {
+@@ -189,19 +188,21 @@ export async function createRule<Params extends RuleParams = never>(
+     throw Boom.badRequest(`Error creating rule: could not create API key - ${error.message}`);
+   }
+ 
+-  await withSpan({ name: 'validateActions', type: 'rules' }, () =>
+-    validateActions(context, ruleType, data, allowMissingConnectorSecrets)
+-  );
+-
+-  await withSpan({ name: 'validateAndAuthorizeSystemActions', type: 'rules' }, () =>
+-    validateAndAuthorizeSystemActions({
+-      actionsClient,
+-      actionsAuthorization: context.actionsAuthorization,
+-      connectorAdapterRegistry: context.connectorAdapterRegistry,
+-      systemActions: data.systemActions,
+-      rule: { consumer: data.consumer, producer: ruleType.producer },
+-    })
++  const { errors: validateErrors, connectors } = await withSpan(
++    { name: 'bulkValidateActions', type: 'rules' },
++    () =>
++      bulkValidateActions(context, [
++        {
++          ruleType,
++          data,
++          rule: { consumer: data.consumer, producer: ruleType.producer },
++          allowMissingConnectorSecrets,
++        },
++      ])
+   );
++  if (validateErrors[0]) {
++    throw validateErrors[0];
++  }
+ 
+   // Throw error if schedule interval is less than the minimum and we are enforcing it
+   const intervalInMs = parseDuration(data.schedule.interval);
+@@ -223,7 +224,7 @@ export async function createRule<Params extends RuleParams = never>(
+     actions: actionsWithRefs,
+     artifacts: artifactsWithRefs,
+   } = await withSpan({ name: 'extractReferences', type: 'rules' }, () =>
+-    extractReferences(context, ruleType, allActions, validatedRuleTypeParams, artifacts)
++    extractReferences(context, ruleType, allActions, validatedRuleTypeParams, artifacts, connectors)
+   );
+ 
+   const createTime = Date.now();
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/update/update_rule.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/update/update_rule.ts
+index 4243a9d235e8..ff9f45303744 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/update/update_rule.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/update/update_rule.ts
+@@ -16,7 +16,6 @@ import {
+   authorizeRuleTypeParams,
+   getRuleNotifyWhenType,
+ } from '../../../../lib';
+-import { validateAndAuthorizeSystemActions } from '../../../../lib/validate_authorize_system_actions';
+ import { WriteOperations, AlertingAuthorizationEntity } from '../../../../authorization';
+ import { parseDuration, getRuleCircuitBreakerErrorMessage } from '../../../../../common';
+ import { getMappedParams, API_KEY_ATTRIBUTES_TO_STRIP } from '../../../../rules_client/common';
+@@ -28,7 +27,7 @@ import type {
+   NormalizedAlertActionWithGeneratedValues,
+ } from '../../../../rules_client/types';
+ import {
+-  validateActions,
++  bulkValidateActions,
+   extractReferences,
+   addGeneratedActionValues,
+   incrementRevision,
+@@ -38,6 +37,7 @@ import {
+   deleteLegacyActionsForRules,
+   migrateLegacyLastRunOutcomeMsg,
+ } from '../../../../rules_client/lib';
++import type { Connectors } from '../../../../rules_client/lib';
+ import type { RuleParams } from '../../types';
+ import type { UpdateRuleData } from './types';
+ import { createRuleSo, getDecryptedRuleSo, getRuleSo } from '../../../../data/rule';
+@@ -193,14 +193,20 @@ async function updateWithOCC<Params extends RuleParams = never>(
+     request: context.request,
+     previousParams: originalRuleSavedObject.attributes.params,
+   });
+-  await validateActions(context, ruleType, data, allowMissingConnectorSecrets);
+-  await validateAndAuthorizeSystemActions({
+-    actionsClient,
+-    actionsAuthorization: context.actionsAuthorization,
+-    connectorAdapterRegistry: context.connectorAdapterRegistry,
+-    systemActions: data.systemActions,
+-    rule: { consumer: originalRuleSavedObject.attributes.consumer, producer: ruleType.producer },
+-  });
++  const { errors: validateErrors, connectors } = await bulkValidateActions(context, [
++    {
++      ruleType,
++      data,
++      rule: {
++        consumer: originalRuleSavedObject.attributes.consumer,
++        producer: ruleType.producer,
++      },
++      allowMissingConnectorSecrets,
++    },
++  ]);
++  if (validateErrors[0]) {
++    throw validateErrors[0];
++  }
+ 
+   // Throw error if schedule interval is less than the minimum and we are enforcing it
+   const intervalInMs = parseDuration(data.schedule.interval);
+@@ -221,6 +227,7 @@ async function updateWithOCC<Params extends RuleParams = never>(
+     shouldIncrementRevision,
+     isSystemAction: (connectorId: string) => actionsClient.isSystemAction(connectorId),
+     changeTracking,
++    connectors,
+   });
+ 
+   // Log warning if schedule interval is less than the minimum but we're not enforcing it
+@@ -286,6 +293,7 @@ async function updateRuleAttributes<Params extends RuleParams = never>({
+   shouldIncrementRevision,
+   isSystemAction,
+   changeTracking,
++  connectors,
+ }: {
+   context: RulesClientContext;
+   updateRuleData: UpdateRuleData<Params>;
+@@ -294,6 +302,7 @@ async function updateRuleAttributes<Params extends RuleParams = never>({
+   shouldIncrementRevision: (params?: Params) => boolean;
+   isSystemAction: (connectorId: string) => boolean;
+   changeTracking?: RuleChangeTracking;
++  connectors?: Connectors;
+   // TODO (http-versioning): This should be of type Rule, change this when all rule types are fixed
+ }): Promise<SanitizedRule<Params>> {
+   const migratedRuleIds = await bulkMigrateLegacyActions({
+@@ -317,7 +326,8 @@ async function updateRuleAttributes<Params extends RuleParams = never>({
+     ruleType,
+     allActions as NormalizedAlertActionWithGeneratedValues[],
+     validatedRuleTypeParams,
+-    artifacts
++    artifacts,
++    connectors
+   );
+ 
+   // Increment revision if applicable field has changed
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/bulk_validate_actions.test.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/bulk_validate_actions.test.ts
+new file mode 100644
+index 000000000000..e787ce23573d
+--- /dev/null
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/bulk_validate_actions.test.ts
+@@ -0,0 +1,233 @@
++/*
++ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
++ * or more contributor license agreements. Licensed under the Elastic License
++ * 2.0; you may not use this file except in compliance with the Elastic License
++ * 2.0.
++ */
++
++import Boom from '@hapi/boom';
++import { createMockConnector } from '@kbn/actions-plugin/server/application/connector/mocks';
++import { actionsAuthorizationMock } from '@kbn/actions-plugin/server/mocks';
++import type { UntypedNormalizedRuleType } from '../../rule_type_registry';
++import { RecoveredActionGroup, RuleNotifyWhen } from '../../../common';
++import type { NormalizedAlertAction, NormalizedSystemAction, RulesClientContext } from '..';
++import { ConnectorAdapterRegistry } from '../../connector_adapters/connector_adapter_registry';
++import { bulkValidateActions } from './bulk_validate_actions';
++import type { ValidateActionsData } from './bulk_validate_actions';
++
++describe('bulkValidateActions', () => {
++  const loggerErrorMock = jest.fn();
++  const getBulkMock = jest.fn();
++  const listTypesMock = jest.fn();
++  const isSystemActionMock = jest.fn();
++  const actionsAuthorization = actionsAuthorizationMock.create();
++
++  const ruleType: jest.Mocked<UntypedNormalizedRuleType> = {
++    id: 'test',
++    name: 'My test rule',
++    actionGroups: [{ id: 'default', name: 'Default' }, RecoveredActionGroup],
++    defaultActionGroupId: 'default',
++    minimumLicenseRequired: 'basic',
++    isExportable: true,
++    recoveryActionGroup: RecoveredActionGroup,
++    executor: jest.fn(),
++    producer: 'alerts',
++    solution: 'stack',
++    cancelAlertsOnRuleTimeout: true,
++    ruleTaskTimeout: '5m',
++    validate: {
++      params: { validate: (params) => params },
++    },
++    alerts: {
++      context: 'context',
++      mappings: { fieldMap: { field: { type: 'fieldType', required: false } } },
++    },
++    category: 'test',
++    validLegacyConsumers: [],
++  };
++
++  const defaultAction: NormalizedAlertAction = {
++    uuid: '111',
++    group: 'default',
++    id: '1',
++    params: {},
++    frequency: {
++      summary: false,
++      notifyWhen: RuleNotifyWhen.ACTIVE,
++      throttle: null,
++    },
++    alertsFilter: {
++      query: { kql: 'test:1', filters: [] },
++      timeframe: { days: [1], hours: { start: '10:00', end: '17:00' }, timezone: 'UTC' },
++    },
++  };
++
++  const data = {
++    schedule: { interval: '1m' },
++    actions: [defaultAction],
++  } as unknown as ValidateActionsData;
++
++  const context = {
++    logger: { error: loggerErrorMock },
++    getActionsClient: () => ({
++      getBulk: getBulkMock,
++      listTypes: listTypesMock,
++      isSystemAction: isSystemActionMock,
++    }),
++    actionsAuthorization,
++    connectorAdapterRegistry: new ConnectorAdapterRegistry(),
++  } as unknown as RulesClientContext;
++
++  const item = {
++    ruleType,
++    data,
++    rule: { consumer: 'alerts', producer: 'alerts' },
++  };
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++    listTypesMock.mockResolvedValue([]);
++    getBulkMock.mockResolvedValue([
++      createMockConnector({ id: '1', actionTypeId: '.email', name: 'email' }),
++    ]);
++  });
++
++  it('ports duplicated uuid parity from validateActions', async () => {
++    const { errors } = await bulkValidateActions(context, [
++      {
++        ...item,
++        data: {
++          ...data,
++          actions: [...data.actions, { ...data.actions[0] }],
++        },
++      },
++    ]);
++    expect(errors[0]?.message).toMatchInlineSnapshot(
++      `"Failed to validate actions due to the following error: Actions have duplicated UUIDs"`
++    );
++  });
++
++  it('ports missing-secrets parity from validateActions', async () => {
++    getBulkMock.mockResolvedValue([{ id: '1', isMissingSecrets: true, name: 'test name' }]);
++    const { errors } = await bulkValidateActions(context, [item]);
++    expect(errors[0]?.message).toMatchInlineSnapshot(
++      `"Failed to validate actions due to the following error: Invalid connectors: test name"`
++    );
++  });
++
++  it('makes one getBulk for two rules sharing connectors', async () => {
++    const { errors } = await bulkValidateActions(context, [item, { ...item }]);
++    expect(errors).toEqual([undefined, undefined]);
++    expect(getBulkMock).toHaveBeenCalledTimes(1);
++    expect(getBulkMock).toHaveBeenCalledWith({ ids: ['1'], throwIfSystemAction: false });
++    expect(listTypesMock).toHaveBeenCalledTimes(1);
++  });
++
++  it('fails only the rule whose connector is missing', async () => {
++    const err = Boom.badRequest('Failed to load action missing (404): not found');
++    getBulkMock
++      .mockRejectedValueOnce(err)
++      .mockRejectedValueOnce(err)
++      .mockResolvedValueOnce([
++        createMockConnector({ id: '1', actionTypeId: '.email', name: 'email' }),
++      ]);
++
++    const { errors } = await bulkValidateActions(context, [
++      {
++        ...item,
++        data: {
++          ...data,
++          actions: [{ ...defaultAction, id: 'missing', uuid: 'aaa' }],
++        },
++      },
++      item,
++    ]);
++
++    expect(errors[0]?.message).toContain('Failed to load action missing');
++    expect(errors[1]).toBeUndefined();
++    // union + one retry per unique id
++    expect(getBulkMock).toHaveBeenCalledTimes(3);
++  });
++
++  it('stores a single-id union error without retry', async () => {
++    const err = Boom.badRequest('Failed to load action 1 (404): not found');
++    getBulkMock.mockRejectedValueOnce(err);
++
++    const { errors } = await bulkValidateActions(context, [item]);
++
++    expect(errors[0]).toBe(err);
++    expect(getBulkMock).toHaveBeenCalledTimes(1);
++  });
++
++  it('does not call ensureAuthorized when there are no system actions', async () => {
++    await bulkValidateActions(context, [item]);
++    expect(actionsAuthorization.ensureAuthorized).not.toHaveBeenCalled();
++  });
++
++  it('only fetches missing ids when connectors are passed in', async () => {
++    const known = new Map([
++      ['1', createMockConnector({ id: '1', actionTypeId: '.email', name: 'email' })],
++    ]);
++    const { errors } = await bulkValidateActions(context, [item], { connectors: known });
++    expect(errors[0]).toBeUndefined();
++    expect(getBulkMock).not.toHaveBeenCalled();
++  });
++
++  it('rejects endpoint security connectors', async () => {
++    getBulkMock.mockResolvedValueOnce([
++      { id: '1', actionTypeId: 'test.endpointSecurity', name: 'test name' },
++    ]);
++    listTypesMock.mockResolvedValueOnce([
++      {
++        id: 'test.endpointSecurity',
++        name: 'endpoint security connector type',
++        subFeature: 'endpointSecurity',
++      },
++    ]);
++    const { errors } = await bulkValidateActions(context, [item]);
++    expect(errors[0]?.message).toMatchInlineSnapshot(
++      `"Failed to validate actions due to the following error: Endpoint security connectors cannot be used as alerting actions"`
++    );
++  });
++
++  it('rejects a non-system action declared as system', async () => {
++    const systemAction: NormalizedSystemAction = {
++      uuid: 'sys-1',
++      id: 'not-system',
++      params: {},
++    };
++    isSystemActionMock.mockReturnValue(false);
++    getBulkMock.mockResolvedValue([
++      createMockConnector({
++        id: 'not-system',
++        actionTypeId: '.test',
++        name: 'not system',
++        isSystemAction: false,
++      }),
++    ]);
++    listTypesMock.mockResolvedValue([
++      {
++        id: '.test',
++        name: 'Test',
++        enabled: true,
++        enabledInConfig: true,
++        enabledInLicense: true,
++        minimumLicenseRequired: 'basic' as const,
++        supportedFeatureIds: ['alerting'],
++        isSystemActionType: true,
++        isDeprecated: false,
++        allowMultipleSystemActions: false,
++        source: 'stack',
++        isTestable: false,
++      },
++    ]);
++
++    const { errors } = await bulkValidateActions(context, [
++      {
++        ...item,
++        data: { schedule: { interval: '1m' }, actions: [], systemActions: [systemAction] },
++      },
++    ]);
++    expect(errors[0]?.message).toBe('Action not-system is not a system action');
++  });
++});
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/bulk_validate_actions.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/bulk_validate_actions.ts
+new file mode 100644
+index 000000000000..bf8d1f269e97
+--- /dev/null
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/bulk_validate_actions.ts
+@@ -0,0 +1,468 @@
++/*
++ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
++ * or more contributor license agreements. Licensed under the Elastic License
++ * 2.0; you may not use this file except in compliance with the Elastic License
++ * 2.0.
++ */
++
++import Boom from '@hapi/boom';
++import { map } from 'lodash';
++import pMap from 'p-map';
++import { i18n } from '@kbn/i18n';
++import type { ActionResult, ConnectorType, InMemoryConnector } from '@kbn/actions-plugin/server';
++import { validateHours } from '../../routes/lib/validate_hours';
++import type { RawRule, RuleSystemAction } from '../../types';
++import { RuleNotifyWhen } from '../../types';
++import type { UntypedNormalizedRuleType } from '../../rule_type_registry';
++import type { NormalizedAlertAction, NormalizedSystemAction } from '../types';
++import type { RulesClientContext } from '../types';
++import { parseDuration } from '../../lib';
++import { getSystemActionKibanaPrivileges } from '../../connector_adapters/get_system_action_kibana_privileges';
++import { bulkValidateConnectorAdapterActionParams } from '../../connector_adapters/validate_rule_action_params';
++import {
++  connectorResults,
++  fetchConnectors,
++  firstConnectorError,
++  type Connectors,
++} from './fetch_connectors';
++
++export type ValidateActionsData = Pick<RawRule, 'notifyWhen' | 'throttle' | 'schedule'> & {
++  actions: NormalizedAlertAction[];
++  systemActions?: NormalizedSystemAction[];
++};
++
++export interface BulkValidateActionsItem {
++  ruleType: UntypedNormalizedRuleType;
++  data: ValidateActionsData;
++  rule: { consumer: string; producer: string };
++  allowMissingConnectorSecrets?: boolean;
++}
++
++const isWorkflowsOnlyConnectorType = ({ supportedFeatureIds }: ConnectorType): boolean =>
++  supportedFeatureIds?.length === 1 && supportedFeatureIds[0] === 'workflows';
++
++const validateItemActions = ({
++  context,
++  ruleType,
++  data,
++  allowMissingConnectorSecrets,
++  actionResults,
++  connectorTypes,
++}: {
++  context: RulesClientContext;
++  ruleType: UntypedNormalizedRuleType;
++  data: ValidateActionsData;
++  allowMissingConnectorSecrets?: boolean;
++  actionResults: Array<ActionResult | InMemoryConnector>;
++  connectorTypes: ConnectorType[];
++}): void => {
++  const { actions, notifyWhen, throttle, systemActions = [] } = data;
++  const hasRuleLevelNotifyWhen = typeof notifyWhen !== 'undefined';
++  const hasRuleLevelThrottle = Boolean(throttle);
++  if (actions.length === 0) {
++    return;
++  }
++
++  const errors = [];
++
++  const allActions = [...actions, ...systemActions];
++  const uniqueActions = new Set(allActions.map((action) => action.uuid));
++  if (uniqueActions.size < allActions.length) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.hasDuplicatedUuid', {
++        defaultMessage: 'Actions have duplicated UUIDs',
++      })
++    );
++  }
++
++  const actionsUsingConnectorsWithMissingSecrets = actionResults.filter(
++    (result) => result.isMissingSecrets
++  );
++
++  if (actionsUsingConnectorsWithMissingSecrets.length) {
++    if (allowMissingConnectorSecrets) {
++      context.logger.error(
++        `Invalid connectors with "allowMissingConnectorSecrets": ${actionsUsingConnectorsWithMissingSecrets
++          .map((connector) => connector.name)
++          .join(', ')}`
++      );
++    } else {
++      errors.push(
++        i18n.translate('xpack.alerting.rulesClient.validateActions.misconfiguredConnector', {
++          defaultMessage: 'Invalid connectors: {groups}',
++          values: {
++            groups: actionsUsingConnectorsWithMissingSecrets
++              .map((connector) => connector.name)
++              .join(', '),
++          },
++        })
++      );
++    }
++  }
++
++  const nonSystemTypes = connectorTypes.filter((type) => !type.isSystemActionType);
++  const endpointSecurityConnectorTypeIds = new Set(
++    nonSystemTypes.filter((type) => type.subFeature === 'endpointSecurity').map((type) => type.id)
++  );
++  const endpointSecurityActionTypeIds = actionResults
++    .map((result) => result.actionTypeId)
++    .filter((id) => endpointSecurityConnectorTypeIds.has(id));
++
++  if (endpointSecurityActionTypeIds.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.endpointSecurityConnector', {
++        defaultMessage: 'Endpoint security connectors cannot be used as alerting actions',
++      })
++    );
++  }
++
++  // short term solution that will be addressed in https://github.com/elastic/response-ops-team/issues/486
++  const workflowsConnectorTypeIds = new Set(
++    nonSystemTypes.filter(isWorkflowsOnlyConnectorType).map((type) => type.id)
++  );
++  const workflowsActionTypeIds = actionResults
++    .map((result) => result.actionTypeId)
++    .filter((id) => workflowsConnectorTypeIds.has(id));
++
++  if (workflowsActionTypeIds.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.workflowsConnector', {
++        defaultMessage: 'This type of connector cannot be used as alerting actions',
++      })
++    );
++  }
++
++  const { actionGroups: alertTypeActionGroups } = ruleType;
++  const usedAlertActionGroups = actions.map((action) => action.group);
++  const availableAlertTypeActionGroups = new Set(map(alertTypeActionGroups, 'id'));
++  const invalidActionGroups = usedAlertActionGroups.filter(
++    (group) => !availableAlertTypeActionGroups.has(group)
++  );
++  if (invalidActionGroups.length) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.invalidGroups', {
++        defaultMessage: 'Invalid action groups: {groups}',
++        values: {
++          groups: invalidActionGroups.join(', '),
++        },
++      })
++    );
++  }
++
++  if (hasRuleLevelNotifyWhen || hasRuleLevelThrottle) {
++    const actionsWithFrequency = actions.filter((action) => Boolean(action.frequency));
++
++    if (actionsWithFrequency.length) {
++      errors.push(
++        i18n.translate('xpack.alerting.rulesClient.validateActions.mixAndMatchFreqParams', {
++          defaultMessage:
++            'Cannot specify per-action frequency params when notify_when or throttle are defined at the rule level: {groups}',
++          values: {
++            groups: actionsWithFrequency.map((a) => a.group).join(', '),
++          },
++        })
++      );
++    }
++  } else {
++    const actionsWithoutFrequency = actions.filter((action) => !action.frequency);
++
++    if (actionsWithoutFrequency.length) {
++      errors.push(
++        i18n.translate('xpack.alerting.rulesClient.validateActions.notAllActionsWithFreq', {
++          defaultMessage: 'Actions missing frequency parameters: {groups}',
++          values: {
++            groups: actionsWithoutFrequency.map((a) => a.group).join(', '),
++          },
++        })
++      );
++    }
++  }
++
++  const scheduleInterval = parseDuration(data.schedule.interval);
++  const actionsWithInvalidThrottles = [];
++  const actionWithoutQueryAndTimeframe = [];
++  const actionWithInvalidTimeframe = [];
++  const actionsWithInvalidTimeRange = [];
++  const actionsWithInvalidDays = [];
++  const actionsWithAlertsFilterWithoutAlertsMapping = [];
++
++  for (const action of actions) {
++    const { alertsFilter } = action;
++
++    if (
++      action.frequency?.notifyWhen === RuleNotifyWhen.THROTTLE &&
++      parseDuration(action.frequency.throttle!) < scheduleInterval
++    ) {
++      actionsWithInvalidThrottles.push(action);
++    }
++
++    if (alertsFilter) {
++      if (!ruleType.alerts) {
++        actionsWithAlertsFilterWithoutAlertsMapping.push(action);
++      }
++
++      if (!alertsFilter.query && !alertsFilter.timeframe) {
++        actionWithoutQueryAndTimeframe.push(action);
++      }
++      if (alertsFilter.timeframe) {
++        if (
++          !alertsFilter.timeframe.hours ||
++          !alertsFilter.timeframe.days ||
++          !alertsFilter.timeframe.timezone
++        ) {
++          actionWithInvalidTimeframe.push(action);
++        }
++        if (alertsFilter.timeframe.hours) {
++          if (
++            validateHours(alertsFilter.timeframe.hours.start) ||
++            validateHours(alertsFilter.timeframe.hours.end)
++          ) {
++            actionsWithInvalidTimeRange.push(action);
++          }
++        }
++        if (alertsFilter.timeframe.days) {
++          if (alertsFilter.timeframe.days.some((day) => ![1, 2, 3, 4, 5, 6, 7].includes(day))) {
++            actionsWithInvalidDays.push(action);
++          }
++        }
++      }
++    }
++  }
++
++  if (actionsWithInvalidThrottles.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.actionsWithInvalidThrottles', {
++        defaultMessage:
++          'Action frequency cannot be shorter than the schedule interval of {scheduleIntervalText}: {groups}',
++        values: {
++          scheduleIntervalText: data.schedule.interval,
++          groups: actionsWithInvalidThrottles
++            .map((a) => `${a.group} (${a.frequency?.throttle})`)
++            .join(', '),
++        },
++      })
++    );
++  }
++
++  if (actionWithoutQueryAndTimeframe.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.actionsWithInvalidAlertsFilter', {
++        defaultMessage: `Action's alertsFilter  must have either "query" or "timeframe" : {uuids}`,
++        values: {
++          uuids: actionWithoutQueryAndTimeframe.map((a) => `${a.uuid}`).join(', '),
++        },
++      })
++    );
++  }
++
++  if (actionWithInvalidTimeframe.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.actionWithInvalidTimeframe', {
++        defaultMessage: `Action's alertsFilter timeframe has missing fields: days, hours or timezone: {uuids}`,
++        values: {
++          uuids: actionWithInvalidTimeframe.map((a) => a.uuid).join(', '),
++        },
++      })
++    );
++  }
++
++  if (actionsWithInvalidDays.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.actionsWithInvalidDays', {
++        defaultMessage: `Action's alertsFilter days has invalid values: {uuidAndDays}`,
++        values: {
++          uuidAndDays: actionsWithInvalidDays
++            .map((a) => `(${a.uuid}:[${a.alertsFilter!.timeframe!.days}]) `)
++            .join(', '),
++        },
++      })
++    );
++  }
++
++  if (actionsWithInvalidTimeRange.length > 0) {
++    errors.push(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.actionsWithInvalidTimeRange', {
++        defaultMessage: `Action's alertsFilter time range has an invalid value: {hours}`,
++        values: {
++          hours: actionsWithInvalidTimeRange
++            .map(
++              (a) =>
++                `${a.alertsFilter!.timeframe!.hours.start}-${a.alertsFilter!.timeframe!.hours.end}`
++            )
++            .join(', '),
++        },
++      })
++    );
++  }
++
++  if (actionsWithAlertsFilterWithoutAlertsMapping.length > 0) {
++    errors.push(
++      i18n.translate(
++        'xpack.alerting.rulesClient.validateActions.actionsWithAlertsFilterWithoutSummaryGetter',
++        {
++          defaultMessage: `This ruleType ({ruleType}) can't have an action with Alerts Filter. Actions: [{uuids}]`,
++          values: {
++            uuids: actionsWithAlertsFilterWithoutAlertsMapping.map((a) => a.uuid).join(', '),
++            ruleType: ruleType.name,
++          },
++        }
++      )
++    );
++  }
++
++  if (errors.length) {
++    throw Boom.badRequest(
++      i18n.translate('xpack.alerting.rulesClient.validateActions.errorSummary', {
++        defaultMessage:
++          'Failed to validate actions due to the following {errorNum, plural, one {error:} other {# errors:\n-}} {errorList}',
++        values: {
++          errorNum: errors.length,
++          errorList: errors.join('\n- '),
++        },
++      })
++    );
++  }
++};
++
++const validateItemSystemActions = async ({
++  context,
++  actionsClient,
++  systemActions,
++  rule,
++  connectors,
++  connectorTypes,
++}: {
++  context: RulesClientContext;
++  actionsClient: Awaited<ReturnType<RulesClientContext['getActionsClient']>>;
++  systemActions: NormalizedSystemAction[];
++  rule: { consumer: string; producer: string };
++  connectors: Connectors;
++  connectorTypes: ConnectorType[];
++}): Promise<void> => {
++  if (systemActions.length === 0) {
++    return;
++  }
++
++  const systemActionCounts: Map<string, number> = systemActions.reduce((acc, action) => {
++    acc.set(action.id, (acc.get(action.id) || 0) + 1);
++    return acc;
++  }, new Map<string, number>());
++
++  const actionIds = Array.from(systemActionCounts.keys());
++  const fetchError = firstConnectorError(connectors, actionIds);
++  if (fetchError) {
++    throw fetchError;
++  }
++
++  const actionResults = connectorResults(connectors, actionIds);
++  const actionTypesWithAllowMultipleSystemActions = new Set(
++    connectorTypes.filter((type) => type.allowMultipleSystemActions).map((type) => type.id)
++  );
++
++  const systemActionsWithActionTypeId: RuleSystemAction[] = [];
++
++  for (const systemAction of systemActions) {
++    const isSystemAction = actionsClient.isSystemAction(systemAction.id);
++    const foundAction = actionResults.find((actionRes) => actionRes.id === systemAction.id);
++
++    if (!isSystemAction || !foundAction) {
++      throw Boom.badRequest(`Action ${systemAction.id} is not a system action`);
++    }
++
++    if (
++      systemActionCounts.has(systemAction.id) &&
++      systemActionCounts.get(systemAction.id)! > 1 &&
++      !actionTypesWithAllowMultipleSystemActions.has(foundAction.actionTypeId)
++    ) {
++      throw Boom.badRequest(`Cannot use action ${systemAction.id} more than once for this rule`);
++    }
++
++    systemActionsWithActionTypeId.push({
++      ...systemAction,
++      actionTypeId: foundAction.actionTypeId,
++    });
++  }
++
++  bulkValidateConnectorAdapterActionParams({
++    connectorAdapterRegistry: context.connectorAdapterRegistry,
++    actions: systemActionsWithActionTypeId,
++  });
++
++  const additionalPrivileges = getSystemActionKibanaPrivileges({
++    connectorAdapterRegistry: context.connectorAdapterRegistry,
++    systemActions: systemActionsWithActionTypeId,
++    rule: { consumer: rule.consumer, producer: rule.producer },
++  });
++
++  await context.actionsAuthorization.ensureAuthorized({
++    operation: 'execute',
++    additionalPrivileges,
++  });
++};
++
++export const bulkValidateActions = async (
++  context: RulesClientContext,
++  items: BulkValidateActionsItem[],
++  { connectors: known }: { connectors?: Connectors } = {}
++): Promise<{ errors: Array<Error | undefined>; connectors: Connectors }> => {
++  const actionsClient = await context.getActionsClient();
++
++  const allIds: string[] = [];
++  for (const item of items) {
++    for (const action of item.data.actions) {
++      allIds.push(action.id);
++    }
++    for (const action of item.data.systemActions ?? []) {
++      allIds.push(action.id);
++    }
++  }
++
++  const connectors = await fetchConnectors(actionsClient, allIds, known);
++  const connectorTypes = await actionsClient.listTypes({ includeSystemActionTypes: true });
++
++  const errors: Array<Error | undefined> = new Array(items.length);
++
++  await pMap(
++    items.map((item, index) => ({ item, index })),
++    async ({ item, index }) => {
++      const { data, ruleType, rule, allowMissingConnectorSecrets } = item;
++      const actionIds = [...new Set(data.actions.map((action) => action.id))];
++
++      const actionFetchError = firstConnectorError(connectors, actionIds);
++      if (actionFetchError && data.actions.length > 0) {
++        errors[index] = actionFetchError;
++        return;
++      }
++
++      try {
++        validateItemActions({
++          context,
++          ruleType,
++          data,
++          allowMissingConnectorSecrets,
++          actionResults: connectorResults(connectors, actionIds),
++          connectorTypes,
++        });
++      } catch (err) {
++        errors[index] = err instanceof Error ? err : new Error(String(err));
++        return;
++      }
++
++      try {
++        await validateItemSystemActions({
++          context,
++          actionsClient,
++          systemActions: data.systemActions ?? [],
++          rule,
++          connectors,
++          connectorTypes,
++        });
++      } catch (err) {
++        errors[index] = err instanceof Error ? err : new Error(String(err));
++      }
++    },
++    { concurrency: 50 }
++  );
++
++  return { errors, connectors };
++};
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/denormalize_actions.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/denormalize_actions.ts
+index 906fbc6b0f63..f65c554af1bd 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/denormalize_actions.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/denormalize_actions.ts
+@@ -11,10 +11,16 @@ import {
+   systemConnectorActionRefPrefix,
+ } from '../common/constants';
+ import type { DenormalizedAction, NormalizedAlertActionWithGeneratedValues } from '../types';
++import {
++  fetchConnectors,
++  firstConnectorError,
++  type Connectors,
++} from './fetch_connectors';
+ 
+ export async function denormalizeActions(
+   actionsClient: ActionsClient,
+-  alertActions: NormalizedAlertActionWithGeneratedValues[]
++  alertActions: NormalizedAlertActionWithGeneratedValues[],
++  connectors?: Connectors
+ ): Promise<{ actions: DenormalizedAction[]; references: SavedObjectReference[] }> {
+   const references: SavedObjectReference[] = [];
+   const actions: DenormalizedAction[] = [];
+@@ -22,12 +28,20 @@ export async function denormalizeActions(
+   if (alertActions.length) {
+     const actionIds = [...new Set(alertActions.map((alertAction) => alertAction.id))];
+ 
+-    const actionResults = await actionsClient.getBulk({
+-      ids: actionIds,
+-      throwIfSystemAction: false,
+-    });
++    const resolved = await fetchConnectors(actionsClient, actionIds, connectors);
++    const fetchError = firstConnectorError(resolved, actionIds);
++    if (fetchError) {
++      throw fetchError;
++    }
+ 
+-    const actionTypeIds = [...new Set(actionResults.map((action) => action.actionTypeId))];
++    const actionTypeIds = [
++      ...new Set(
++        actionIds.flatMap((id) => {
++          const entry = resolved.get(id);
++          return entry && !(entry instanceof Error) ? [entry.actionTypeId] : [];
++        })
++      ),
++    ];
+ 
+     actionTypeIds.forEach((id) => {
+       // Notify action type usage via "isActionTypeEnabled" function
+@@ -35,9 +49,9 @@ export async function denormalizeActions(
+     });
+ 
+     alertActions.forEach(({ id, ...alertAction }, i) => {
+-      const actionResultValue = actionResults.find((action) => action.id === id);
++      const actionResultValue = resolved.get(id);
+ 
+-      if (actionResultValue) {
++      if (actionResultValue && !(actionResultValue instanceof Error)) {
+         if (actionsClient.isPreconfigured(id)) {
+           actions.push({
+             ...alertAction,
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/extract_references.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/extract_references.ts
+index ae4322d912e0..f6cdc66647c9 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/extract_references.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/extract_references.ts
+@@ -13,6 +13,7 @@ import { extractedSavedObjectParamReferenceNamePrefix } from '../common/constant
+ import type { RulesClientContext, DenormalizedArtifacts } from '../types';
+ import { denormalizeActions } from './denormalize_actions';
+ import { denormalizeArtifacts } from './denormalize_artifacts';
++import type { Connectors } from './fetch_connectors';
+ 
+ export async function extractReferences<
+   Params extends RuleTypeParams,
+@@ -22,7 +23,8 @@ export async function extractReferences<
+   ruleType: UntypedNormalizedRuleType,
+   ruleActions: NormalizedAlertActionWithGeneratedValues[],
+   ruleParams: Params,
+-  ruleArtifacts: Artifacts
++  ruleArtifacts: Artifacts,
++  connectors?: Connectors
+ ): Promise<{
+   actions: DenormalizedAction[];
+   artifacts: Required<DenormalizedArtifacts>;
+@@ -32,7 +34,8 @@ export async function extractReferences<
+   const actionsClient = await context.getActionsClient();
+   const { references: actionReferences, actions } = await denormalizeActions(
+     actionsClient,
+-    ruleActions
++    ruleActions,
++    connectors
+   );
+ 
+   const { artifacts, references: artifactReferences } = denormalizeArtifacts(ruleArtifacts);
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/fetch_connectors.test.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/fetch_connectors.test.ts
+new file mode 100644
+index 000000000000..9a67ca771c9a
+--- /dev/null
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/fetch_connectors.test.ts
+@@ -0,0 +1,110 @@
++/*
++ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
++ * or more contributor license agreements. Licensed under the Elastic License
++ * 2.0; you may not use this file except in compliance with the Elastic License
++ * 2.0.
++ */
++
++import Boom from '@hapi/boom';
++import { actionsClientMock } from '@kbn/actions-plugin/server/mocks';
++import { createMockConnector } from '@kbn/actions-plugin/server/application/connector/mocks';
++import { fetchConnectors, firstConnectorError } from './fetch_connectors';
++
++describe('fetchConnectors', () => {
++  const actionsClient = actionsClientMock.create();
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++  });
++
++  it('fetches missing ids and merges into a map', async () => {
++    const a = createMockConnector({ id: 'a', actionTypeId: '.email', name: 'A' });
++    const b = createMockConnector({ id: 'b', actionTypeId: '.slack', name: 'B' });
++    actionsClient.getBulk.mockResolvedValueOnce([a, b]);
++
++    const result = await fetchConnectors(actionsClient, ['a', 'b', 'a']);
++
++    expect(actionsClient.getBulk).toHaveBeenCalledTimes(1);
++    expect(actionsClient.getBulk).toHaveBeenCalledWith({
++      ids: ['a', 'b'],
++      throwIfSystemAction: false,
++    });
++    expect(result.get('a')).toBe(a);
++    expect(result.get('b')).toBe(b);
++  });
++
++  it('skips ids already present in known', async () => {
++    const a = createMockConnector({ id: 'a', actionTypeId: '.email', name: 'A' });
++    const b = createMockConnector({ id: 'b', actionTypeId: '.slack', name: 'B' });
++    const known = new Map([['a', a]]);
++    actionsClient.getBulk.mockResolvedValueOnce([b]);
++
++    const result = await fetchConnectors(actionsClient, ['a', 'b'], known);
++
++    expect(actionsClient.getBulk).toHaveBeenCalledWith({
++      ids: ['b'],
++      throwIfSystemAction: false,
++    });
++    expect(result.get('a')).toBe(a);
++    expect(result.get('b')).toBe(b);
++  });
++
++  it('does not refetch an id that known already has as failed', async () => {
++    const err = new Error('already failed');
++    const known = new Map([['a', err]]);
++
++    const result = await fetchConnectors(actionsClient, ['a'], known);
++
++    expect(actionsClient.getBulk).not.toHaveBeenCalled();
++    expect(result.get('a')).toBe(err);
++  });
++
++  it('stores a single-id load failure without retrying', async () => {
++    const err = Boom.badRequest('Failed to load action a (404): not found');
++    actionsClient.getBulk.mockRejectedValueOnce(err);
++
++    const result = await fetchConnectors(actionsClient, ['a']);
++
++    expect(actionsClient.getBulk).toHaveBeenCalledTimes(1);
++    expect(result.get('a')).toBe(err);
++  });
++
++  it('retries each unique id once when the union load fails', async () => {
++    const unionErr = Boom.badRequest('Failed to load action a (404): not found');
++    const b = createMockConnector({ id: 'b', actionTypeId: '.slack', name: 'B' });
++    const aErr = Boom.badRequest('Failed to load action a (404): not found');
++
++    actionsClient.getBulk
++      .mockRejectedValueOnce(unionErr)
++      .mockRejectedValueOnce(aErr)
++      .mockResolvedValueOnce([b]);
++
++    const result = await fetchConnectors(actionsClient, ['a', 'b']);
++
++    expect(actionsClient.getBulk).toHaveBeenCalledTimes(3);
++    expect(result.get('a')).toBe(aErr);
++    expect(result.get('b')).toBe(b);
++  });
++
++  it('stores non-load failures against every id without retry', async () => {
++    const err = new Error('authz boom');
++    actionsClient.getBulk.mockRejectedValueOnce(err);
++
++    const result = await fetchConnectors(actionsClient, ['a', 'b']);
++
++    expect(actionsClient.getBulk).toHaveBeenCalledTimes(1);
++    expect(result.get('a')).toBe(err);
++    expect(result.get('b')).toBe(err);
++  });
++
++  it('firstConnectorError returns the first stored error in id order', () => {
++    const errA = new Error('a');
++    const errB = new Error('b');
++    const connectors = new Map<string, Error>([
++      ['a', errA],
++      ['b', errB],
++    ]);
++    expect(firstConnectorError(connectors, ['b', 'a'])).toBe(errB);
++    expect(firstConnectorError(connectors, ['missing'])).toBeUndefined();
++  });
++});
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/fetch_connectors.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/fetch_connectors.ts
+new file mode 100644
+index 000000000000..b9b4aa147205
+--- /dev/null
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/fetch_connectors.ts
+@@ -0,0 +1,102 @@
++/*
++ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
++ * or more contributor license agreements. Licensed under the Elastic License
++ * 2.0; you may not use this file except in compliance with the Elastic License
++ * 2.0.
++ */
++
++import Boom from '@hapi/boom';
++import pMap from 'p-map';
++import type { ActionResult, ActionsClient, InMemoryConnector } from '@kbn/actions-plugin/server';
++
++export type ConnectorEntry = ActionResult | InMemoryConnector | Error;
++export type Connectors = Map<string, ConnectorEntry>;
++
++const LOAD_FAIL_PREFIX = 'Failed to load action';
++
++const isLoadFailure = (err: unknown): boolean =>
++  Boom.isBoom(err) &&
++  err.output.statusCode === 400 &&
++  typeof err.message === 'string' &&
++  err.message.startsWith(LOAD_FAIL_PREFIX);
++
++const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
++
++/** First stored Error among `ids` in order, if any. */
++export const firstConnectorError = (connectors: Connectors, ids: string[]): Error | undefined => {
++  for (const id of ids) {
++    const entry = connectors.get(id);
++    if (entry instanceof Error) {
++      return entry;
++    }
++  }
++  return undefined;
++};
++
++/** Successful connector lookups for `ids` (skips Errors and missing). */
++export const connectorResults = (
++  connectors: Connectors,
++  ids: string[]
++): Array<ActionResult | InMemoryConnector> => {
++  const out: Array<ActionResult | InMemoryConnector> = [];
++  for (const id of ids) {
++    const entry = connectors.get(id);
++    if (entry && !(entry instanceof Error)) {
++      out.push(entry);
++    }
++  }
++  return out;
++};
++
++/**
++ * Fetches only IDs not already in `known`; returns a merged map. Never throws.
++ * On a union `Failed to load action` 400 with multiple IDs, retries each ID once.
++ */
++export const fetchConnectors = async (
++  actionsClient: ActionsClient,
++  ids: string[],
++  known?: Connectors
++): Promise<Connectors> => {
++  const result: Connectors = new Map(known);
++  const missing = [...new Set(ids)].filter((id) => !result.has(id));
++  if (missing.length === 0) {
++    return result;
++  }
++
++  try {
++    const fetched = await actionsClient.getBulk({ ids: missing, throwIfSystemAction: false });
++    for (const connector of fetched) {
++      result.set(connector.id, connector);
++    }
++  } catch (err) {
++    if (!isLoadFailure(err) || missing.length === 1) {
++      const stored = asError(err);
++      for (const id of missing) {
++        result.set(id, stored);
++      }
++      return result;
++    }
++
++    await pMap(
++      missing,
++      async (id) => {
++        try {
++          const [connector] = await actionsClient.getBulk({
++            ids: [id],
++            throwIfSystemAction: false,
++          });
++          if (connector) {
++            result.set(id, connector);
++          } else {
++            result.set(id, asError(err));
++          }
++        } catch (e) {
++          result.set(id, asError(e));
++        }
++      },
++      { concurrency: 50 }
++    );
++  }
++
++  return result;
++};
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts
+index d98d6bcf6528..5b4462d9725f 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts
+@@ -11,6 +11,10 @@ export { getRuleSavedObject } from './get_rule_saved_object';
+ 
+ export { extractReferences } from './extract_references';
+ export { validateActions } from './validate_actions';
++export { bulkValidateActions } from './bulk_validate_actions';
++export type { ValidateActionsData, BulkValidateActionsItem } from './bulk_validate_actions';
++export { fetchConnectors } from './fetch_connectors';
++export type { Connectors } from './fetch_connectors';
+ export { updateMeta } from './update_meta';
+ export { updateMetaAttributes } from './update_meta_attributes';
+ export * from './get_alert_from_raw';
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/validate_actions.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/validate_actions.ts
+index 38fbe19776a6..abcb7bab0905 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/validate_actions.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/validate_actions.ts
+@@ -10,17 +10,13 @@ import { map } from 'lodash';
+ import { i18n } from '@kbn/i18n';
+ import type { ConnectorType } from '@kbn/actions-plugin/server';
+ import { validateHours } from '../../routes/lib/validate_hours';
+-import type { RawRule } from '../../types';
+ import { RuleNotifyWhen } from '../../types';
+ import type { UntypedNormalizedRuleType } from '../../rule_type_registry';
+-import type { NormalizedAlertAction, NormalizedSystemAction } from '../types';
+ import type { RulesClientContext } from '../types';
+ import { parseDuration } from '../../lib';
++import type { ValidateActionsData } from './bulk_validate_actions';
+ 
+-export type ValidateActionsData = Pick<RawRule, 'notifyWhen' | 'throttle' | 'schedule'> & {
+-  actions: NormalizedAlertAction[];
+-  systemActions?: NormalizedSystemAction[];
+-};
++export type { ValidateActionsData };
+ 
+ const isWorkflowsOnlyConnectorType = ({ supportedFeatureIds }: ConnectorType): boolean =>
+   supportedFeatureIds?.length === 1 && supportedFeatureIds[0] === 'workflows';

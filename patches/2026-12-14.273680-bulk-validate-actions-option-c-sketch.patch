@@ -1,0 +1,328 @@
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts
+index a2515c815862..63d613b1f098 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_create/bulk_create_rules.ts
+@@ -16,6 +16,7 @@ import { getRuleCircuitBreakerErrorMessage, parseDuration } from '../../../../..
+ import {
+   addGeneratedActionValues,
+   bulkScheduleTask,
++  createCachedActionsClient,
+   updateMeta,
+ } from '../../../../rules_client/lib';
+ import { validateRuleTypeParams } from '../../../../lib';
+@@ -46,6 +47,21 @@ import { invalidateKeys, type ApiKeyEntry } from '../common_utils/invalidate_key
+ import { logRuleChanges } from '../common_utils/log_rule_changes';
+ import { reportRuleCreatedEvent } from '../common_utils/event_based_telemetry';
+ 
++const collectBatchActionIds = <Params extends RuleParams>(
++  batch: Array<{ id: string; rule: BulkCreateRulesItem<Params> }>
++): string[] => {
++  const ids = new Set<string>();
++  for (const { rule } of batch) {
++    for (const action of rule.data.actions ?? []) {
++      ids.add(action.id);
++    }
++    for (const action of rule.data.systemActions ?? []) {
++      ids.add(action.id);
++    }
++  }
++  return [...ids];
++};
++
+ export async function bulkCreateRules<Params extends RuleParams = never>(
+   context: RulesClientContext,
+   params: BulkCreateRulesParams<Params>
+@@ -283,14 +299,25 @@ async function runBatch<Params extends RuleParams>({
+   const invalidKeys: ApiKeyEntry[] = [];
+   const errors: BulkOperationError[] = [];
+ 
++  // Option C: one request-scoped connector cache for this batch. prepareRule unchanged —
++  // validateActions / system authorize / denormalize all hit getBulk/listTypes via the wrapper.
++  const cachedActionsClient = createCachedActionsClient(actionsClient);
++  await withSpan({ name: 'bulkCreateRules.runBatch.prefetchConnectors', type: 'rules' }, () =>
++    cachedActionsClient.prefetch(collectBatchActionIds(batch))
++  );
++  const batchContext: RulesClientContext = {
++    ...context,
++    getActionsClient: async () => cachedActionsClient,
++  };
++
+   // Phase B1: per-rule prepare (high latency validation + API key generation).
+   await withSpan({ name: 'bulkCreateRules.runBatch.pMap.prepareRule', type: 'rules' }, () =>
+     pMap(
+       batch,
+       async ({ id, rule }) => {
+         const { prepared, error } = await prepareRule({
+-          context,
+-          actionsClient,
++          context: batchContext,
++          actionsClient: cachedActionsClient,
+           username,
+           profileUid,
+           id,
+diff --git a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts
+index 47d8b3c40508..d4b1c7e28373 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/application/rule/methods/bulk_update/bulk_update_rules.ts
+@@ -29,6 +29,7 @@ import {
+ import { bulkCreateRulesSo } from '../../../../data/rule';
+ import {
+   bulkMigrateLegacyActions,
++  createCachedActionsClient,
+   deleteLegacyActionsForRules,
+ } from '../../../../rules_client/lib';
+ import type { RawRule } from '../../../../types';
+@@ -47,6 +48,21 @@ import type {
+ } from './types';
+ import { loadPending, prepareUpdate, updateTaskSchedules } from './utils';
+ 
++const collectPendingActionIds = <Params extends RuleParams>(
++  pending: Array<Pending<Params>>
++): string[] => {
++  const ids = new Set<string>();
++  for (const { item } of pending) {
++    for (const action of item.data.actions ?? []) {
++      ids.add(action.id);
++    }
++    for (const action of item.data.systemActions ?? []) {
++      ids.add(action.id);
++    }
++  }
++  return [...ids];
++};
++
+ export async function bulkUpdateRules<Params extends RuleParams = never>(
+   context: RulesClientContext,
+   params: BulkUpdateRulesParams<Params>
+@@ -362,6 +378,16 @@ async function putAttempt<Params extends RuleParams>({
+   const invalidKeys: ApiKeyEntry[] = [];
+   const errors: BulkOperationError[] = [];
+ 
++  // Option C: batch-scoped connector cache; prepareUpdate / validators untouched.
++  const cachedActionsClient = createCachedActionsClient(actionsClient);
++  await withSpan({ name: 'bulkUpdateRules.putAttempt.prefetchConnectors', type: 'rules' }, () =>
++    cachedActionsClient.prefetch(collectPendingActionIds(pending))
++  );
++  const batchContext: RulesClientContext = {
++    ...context,
++    getActionsClient: async () => cachedActionsClient,
++  };
++
+   await withSpan(
+     {
+       name: 'bulkUpdateRules.putAttempt.pMap.prepareUpdate',
+@@ -373,8 +399,8 @@ async function putAttempt<Params extends RuleParams>({
+         pending,
+         async ({ item, original }) => {
+           const { prepared, error } = await prepareUpdate({
+-            context,
+-            actionsClient,
++            context: batchContext,
++            actionsClient: cachedActionsClient,
+             username,
+             profileUid,
+             item,
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/cached_actions_client.test.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/cached_actions_client.test.ts
+new file mode 100644
+index 000000000000..2947934f3b2e
+--- /dev/null
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/cached_actions_client.test.ts
+@@ -0,0 +1,83 @@
++/*
++ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
++ * or more contributor license agreements. Licensed under the Elastic License
++ * 2.0; you may not use this file except in compliance with the Elastic License
++ * 2.0.
++ */
++
++import { actionsClientMock } from '@kbn/actions-plugin/server/mocks';
++import { createMockConnector } from '@kbn/actions-plugin/server/application/connector/mocks';
++import { createCachedActionsClient } from './cached_actions_client';
++
++describe('createCachedActionsClient', () => {
++  const inner = actionsClientMock.create();
++
++  beforeEach(() => {
++    jest.resetAllMocks();
++  });
++
++  it('prefetches once; subsequent getBulk hits are served from cache', async () => {
++    const a = createMockConnector({ id: 'a', actionTypeId: '.email', name: 'A' });
++    const b = createMockConnector({ id: 'b', actionTypeId: '.slack', name: 'B' });
++    inner.getBulk.mockResolvedValueOnce([a, b]);
++
++    const cached = createCachedActionsClient(inner);
++    await cached.prefetch(['a', 'b']);
++
++    const first = await cached.getBulk({ ids: ['a'], throwIfSystemAction: false });
++    const second = await cached.getBulk({ ids: ['b', 'a'], throwIfSystemAction: false });
++
++    expect(inner.getBulk).toHaveBeenCalledTimes(1);
++    expect(first).toEqual([a]);
++    expect(second).toEqual([b, a]);
++  });
++
++  it('falls through to inner getBulk for ids not in the cache', async () => {
++    const a = createMockConnector({ id: 'a', actionTypeId: '.email', name: 'A' });
++    const b = createMockConnector({ id: 'b', actionTypeId: '.slack', name: 'B' });
++    inner.getBulk.mockResolvedValueOnce([a]).mockResolvedValueOnce([b]);
++
++    const cached = createCachedActionsClient(inner);
++    await cached.prefetch(['a']);
++    const result = await cached.getBulk({ ids: ['a', 'b'], throwIfSystemAction: false });
++
++    expect(inner.getBulk).toHaveBeenCalledTimes(2);
++    expect(inner.getBulk).toHaveBeenNthCalledWith(2, {
++      ids: ['b'],
++      throwIfSystemAction: false,
++    });
++    expect(result).toEqual([a, b]);
++  });
++
++  it('soft-fails prefetch and still serves later getBulk via inner', async () => {
++    const a = createMockConnector({ id: 'a', actionTypeId: '.email', name: 'A' });
++    inner.getBulk.mockRejectedValueOnce(new Error('prefetch boom')).mockResolvedValueOnce([a]);
++
++    const cached = createCachedActionsClient(inner);
++    await expect(cached.prefetch(['a'])).resolves.toBeUndefined();
++
++    const result = await cached.getBulk({ ids: ['a'], throwIfSystemAction: false });
++    expect(result).toEqual([a]);
++    expect(inner.getBulk).toHaveBeenCalledTimes(2);
++  });
++
++  it('caches listTypes by args', async () => {
++    inner.listTypes.mockResolvedValueOnce([{ id: '.email' } as never]);
++
++    const cached = createCachedActionsClient(inner);
++    const a = await cached.listTypes({});
++    const b = await cached.listTypes({});
++    const c = await cached.listTypes({ includeSystemActionTypes: true });
++
++    expect(a).toBe(b);
++    expect(inner.listTypes).toHaveBeenCalledTimes(2);
++    expect(c).not.toBe(a);
++  });
++
++  it('forwards other methods to the inner client', () => {
++    inner.isSystemAction.mockReturnValue(true);
++    const cached = createCachedActionsClient(inner);
++    expect(cached.isSystemAction('x')).toBe(true);
++    expect(inner.isSystemAction).toHaveBeenCalledWith('x');
++  });
++});
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/cached_actions_client.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/cached_actions_client.ts
+new file mode 100644
+index 000000000000..148bdd1fe820
+--- /dev/null
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/cached_actions_client.ts
+@@ -0,0 +1,96 @@
++/*
++ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
++ * or more contributor license agreements. Licensed under the Elastic License
++ * 2.0; you may not use this file except in compliance with the Elastic License
++ * 2.0.
++ */
++
++import type {
++  ActionResult,
++  ActionsClient,
++  ConnectorType,
++  InMemoryConnector,
++} from '@kbn/actions-plugin/server';
++
++type GetBulkArgs = {
++  ids: string[];
++  throwIfSystemAction?: boolean;
++};
++
++type ListTypesArgs = Parameters<ActionsClient['listTypes']>[0];
++
++/**
++ * Option C sketch (#273680): request-scoped memoization of `getBulk` / `listTypes`.
++ * Does not change validateActions / denormalizeActions — they keep calling through
++ * context.getActionsClient(), so callers must pass a context whose getActionsClient
++ * returns this wrapper for the lifetime of one bulk batch only.
++ */
++export type CachedActionsClient = ActionsClient & {
++  /** Soft-fail union prefetch. On error, cache stays empty and per-call getBulk falls through. */
++  prefetch: (ids: string[]) => Promise<void>;
++};
++
++export const createCachedActionsClient = (inner: ActionsClient): CachedActionsClient => {
++  const byId = new Map<string, ActionResult | InMemoryConnector>();
++  const listTypesByKey = new Map<string, ConnectorType[]>();
++
++  const prefetch = async (ids: string[]): Promise<void> => {
++    const missing = [...new Set(ids)].filter((id) => !byId.has(id));
++    if (missing.length === 0) {
++      return;
++    }
++    try {
++      const fetched = await inner.getBulk({ ids: missing, throwIfSystemAction: false });
++      for (const connector of fetched) {
++        byId.set(connector.id, connector);
++      }
++    } catch {
++      // Soft-fail: leave cache incomplete; subsequent getBulk hits `inner` for misses.
++    }
++  };
++
++  const getBulk = async ({
++    ids,
++    throwIfSystemAction = true,
++  }: GetBulkArgs): Promise<Array<ActionResult | InMemoryConnector>> => {
++    const unique = [...new Set(ids)];
++    const missing = unique.filter((id) => !byId.has(id));
++    if (missing.length > 0) {
++      const fetched = await inner.getBulk({ ids: missing, throwIfSystemAction });
++      for (const connector of fetched) {
++        byId.set(connector.id, connector);
++      }
++    }
++    return unique.flatMap((id) => {
++      const connector = byId.get(id);
++      return connector ? [connector] : [];
++    });
++  };
++
++  const listTypes = async (args: ListTypesArgs = {}): Promise<ConnectorType[]> => {
++    const key = JSON.stringify(args ?? {});
++    const cached = listTypesByKey.get(key);
++    if (cached) {
++      return cached;
++    }
++    const types = await inner.listTypes(args);
++    listTypesByKey.set(key, types);
++    return types;
++  };
++
++  return new Proxy(inner, {
++    get(target, prop, receiver) {
++      if (prop === 'prefetch') {
++        return prefetch;
++      }
++      if (prop === 'getBulk') {
++        return getBulk;
++      }
++      if (prop === 'listTypes') {
++        return listTypes;
++      }
++      const value = Reflect.get(target, prop, receiver);
++      return typeof value === 'function' ? value.bind(target) : value;
++    },
++  }) as CachedActionsClient;
++};
+diff --git a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts
+index d98d6bcf6528..8c3be9c7c94d 100644
+--- a/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts
++++ b/x-pack/platform/plugins/shared/alerting/server/rules_client/lib/index.ts
+@@ -11,6 +11,8 @@ export { getRuleSavedObject } from './get_rule_saved_object';
+ 
+ export { extractReferences } from './extract_references';
+ export { validateActions } from './validate_actions';
++export { createCachedActionsClient } from './cached_actions_client';
++export type { CachedActionsClient } from './cached_actions_client';
+ export { updateMeta } from './update_meta';
+ export { updateMetaAttributes } from './update_meta_attributes';
+ export * from './get_alert_from_raw';
