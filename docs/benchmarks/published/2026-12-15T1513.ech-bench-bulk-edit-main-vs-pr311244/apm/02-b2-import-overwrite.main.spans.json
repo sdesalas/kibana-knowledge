@@ -1,5 +1,5 @@
 {
- "title": "#2 B2 Import \u2192 Overwrite the same 1,000 rules (2 actions each) (main)",
+ "title": "#2 Import \u2192 Overwrite the same 1,000 rules (2 actions each) (main)",
  "trace_id": "6cedd5ab64cb821feb241c6665f2bf67",
  "kibana_url": null,
  "transaction": {
