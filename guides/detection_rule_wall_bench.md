@@ -78,6 +78,7 @@ Source narrative (why each scenario exists): [`../demos/benchmark-scenarios.md`]
 | 12 | Import → Update +1 connector (actions only). | 🟤 #291560, 🟠 #290306 |
 | 13 | Delete 1,000 rules with gaps. | 🔵 #287065 |
 | 14 | Delete 21 shared exception lists (`TYPE=detection`). | 🟢 #285608 |
+| 15 | Bulk edit 1,000 rules → `set_rule_actions` (shared connector). | `bulkEditRules()`; connector prefetch #273680 (not yet applied here) |
 
 ### PRs (short)
 
@@ -95,7 +96,7 @@ Source narrative (why each scenario exists): [`../demos/benchmark-scenarios.md`]
 | Endpoint | Scenarios |
 |---|---|
 | `POST /api/detection_engine/rules/_import` | 1–2, 5–6, 9–12 |
-| `POST /api/detection_engine/rules/_bulk_action` | 3–4, 7–8, 13 |
+| `POST /api/detection_engine/rules/_bulk_action` | 3–4, 7–8, 13, 15 |
 | `POST /internal/api/exception_lists/_bulk_action` | 14 |
 
 Every import uses query flags (baked into `parallel_import_rules.sh`):
@@ -411,6 +412,8 @@ run_timed B1 9 "Import 1000enabled.rules+connector-email-smtp.ndjson" "--- impor
   env DELETE=1 IMPORT_FILE="$DATA/1000enabled.rules+connector-email-smtp.ndjson" ./parallel_import_rules.sh
 run_timed B2 12 "Import overwrite +2connectors-email-smtp-cases" "--- import timings ---" \
   env DELETE=0 IMPORT_FILE="$DATA/1000enabled.rules+2connectors-email-smtp-cases.ndjson" ./parallel_import_rules.sh
+run_timed B3 15 "bulk_action edit set_rule_actions (bench-email-connector)" "--- edit timings ---" \
+  env ACTION=edit EDIT_BODY='[{"type":"set_rule_actions","value":{"actions":[{"id":"bench-email-connector","group":"default","params":{"message":"Rule {{context.rule.name}} generated {{state.signals_count}} alerts","to":["elastic@elastic.co"],"subject":"test subject"},"frequency":{"summary":true,"notifyWhen":"onActiveAlert","throttle":null}}]}}]' ./parallel_bulk_action.sh
 run_seed C-wipe "delete before Branch C" \
   env ACTION=delete ./parallel_bulk_action.sh
 run_seed C-wipe-lists "exception lists before Branch C" \
@@ -449,6 +452,7 @@ echo done > "$RESULTS/DONE.txt"
 | A8 | 8 | after A7 | delete (no gaps) | `ACTION=delete` |
 | B1 | 9 | clean | Import | `…+connector-email-smtp.ndjson` |
 | B2 | 12 | after B1 | Import overwrite | `DELETE=0` `…+2connectors-email-smtp-cases.ndjson` |
+| B3 | 15 | after B2 (connector `bench-email-connector` exists) | `_bulk_action` edit `set_rule_actions` | `ACTION=edit` + `EDIT_BODY` (see driver) |
 | — | — | wipe rules + all lists | (seed) | before C |
 | C1 | 10 | clean | Import | `…+20exceptionlists.ndjson` |
 | C2 | 11 | after C1 | Import overwrite | `DELETE=0` `…+21exceptionlists.ndjson` |
