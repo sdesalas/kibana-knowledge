@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APM waterfalls: connector prefetch PR #311244 vs main (ECH, run 3)</title>
+<style>
+:root {
+  --bg: #ffffff;
+  --bg-alt: #f7f8fc;
+  --bg-hover: #eef3fc;
+  --text: #1d2a3e;
+  --muted: #5a6d8c;
+  --border: #e3e8f2;
+  --tag-bg: #e3e8f2;
+  --link: #0b64dd;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b1628;
+    --bg-alt: #111c2e;
+    --bg-hover: #17253c;
+    --text: #dfe5ef;
+    --muted: #8e9fbc;
+    --border: #23314a;
+    --tag-bg: #23314a;
+    --link: #61a2ff;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+header { padding: 20px 24px 12px; border-bottom: 1px solid var(--border); }
+h1 { font-size: 18px; margin: 0 0 8px; font-weight: 600; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); }
+.meta a { color: var(--link); }
+.pill {
+  display: inline-flex; align-items: center;
+  padding: 0 7px; border-radius: 3px; font-size: 11px; line-height: 18px;
+  background: var(--tag-bg); color: var(--text); white-space: nowrap;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+main { padding: 16px 24px 32px; max-width: 1200px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; }
+tr:hover td { background: var(--bg-hover); }
+td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.idx { color: var(--muted); width: 2.5em; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.note { margin-top: 16px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>APM waterfalls: connector prefetch PR #311244 vs main (ECH, run 3)</h1>
+  <div class="meta">
+    <span class="pill mono">r3</span>
+    <span class="pill mono">PR b2631e12</span>
+    <span class="pill mono">main 0acd4dd2</span>
+    <a href="https://github.com/elastic/kibana/pull/311244">PR #311244</a>
+    <a href="https://github.com/elastic/kibana/issues/273680">Ticket #273680</a>
+    <a href="SUMMARY.md">SUMMARY</a>
+  </div>
+</header>
+<main>
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Scenario</th>
+        <th class="num">main APM</th>
+        <th class="num">main spans</th>
+        <th>main waterfall</th>
+        <th class="num">PR APM</th>
+        <th class="num">PR spans</th>
+        <th>PR waterfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="idx">1</td>
+        <td>B1 Import → Create 1,000 enabled rules + 1 connector.</td>
+        <td class="num mono">20.6s</td>
+        <td class="num mono">8282</td>
+        <td><a href="apm/01-b1-import-create.main.html">01-b1-import-create.main.html</a></td>
+        <td class="num mono">19.1s</td>
+        <td class="num mono">4302</td>
+        <td><a href="apm/01-b1-import-create.pr.html">01-b1-import-create.pr.html</a></td>
+      </tr>
+      <tr>
+        <td class="idx">2</td>
+        <td>B2 Import → Overwrite the same 1,000 rules (2 actions each). <span class="pill" title="9989/10512 expected=10512">incomplete</span></td>
+        <td class="num mono">41.1s</td>
+        <td class="num mono">10512</td>
+        <td><a href="apm/02-b2-import-overwrite.main.html">02-b2-import-overwrite.main.html</a></td>
+        <td class="num mono">35.5s</td>
+        <td class="num mono">5467</td>
+        <td><a href="apm/02-b2-import-overwrite.pr.html">02-b2-import-overwrite.pr.html</a></td>
+      </tr>
+      <tr>
+        <td class="idx">3</td>
+        <td>E1 Bulk edit 1,000 rules → add a tag.</td>
+        <td class="num mono">20.0s</td>
+        <td class="num mono">4213</td>
+        <td><a href="apm/03-e1-edit-add-tag.main.html">03-e1-edit-add-tag.main.html</a></td>
+        <td class="num mono">17.8s</td>
+        <td class="num mono">2190</td>
+        <td><a href="apm/03-e1-edit-add-tag.pr.html">03-e1-edit-add-tag.pr.html</a></td>
+      </tr>
+      <tr>
+        <td class="idx">4</td>
+        <td>E2 Bulk edit 1,000 rules → set 1 shared connector.</td>
+        <td class="num mono">28.4s</td>
+        <td class="num mono">8690</td>
+        <td><a href="apm/04-e2-edit-set-1-action.main.html">04-e2-edit-set-1-action.main.html</a></td>
+        <td class="num mono">21.2s</td>
+        <td class="num mono">2191</td>
+        <td><a href="apm/04-e2-edit-set-1-action.pr.html">04-e2-edit-set-1-action.pr.html</a></td>
+      </tr>
+      <tr>
+        <td class="idx">5</td>
+        <td>E3 Bulk edit 1,000 rules → set investigation fields.</td>
+        <td class="num mono">27.7s</td>
+        <td class="num mono">6479</td>
+        <td><a href="apm/05-e3-edit-investigation-fields.main.html">05-e3-edit-investigation-fields.main.html</a></td>
+        <td class="num mono">26.3s</td>
+        <td class="num mono">4408</td>
+        <td><a href="apm/05-e3-edit-investigation-fields.pr.html">05-e3-edit-investigation-fields.pr.html</a></td>
+      </tr>
+      <tr>
+        <td class="idx">6</td>
+        <td>E4 Bulk edit 1,000 rules → set 2 actions (connector + Cases).</td>
+        <td class="num mono">33.6s</td>
+        <td class="num mono">10887</td>
+        <td><a href="apm/06-e4-edit-set-2-actions.main.html">06-e4-edit-set-2-actions.main.html</a></td>
+        <td class="num mono">23.0s</td>
+        <td class="num mono">3272</td>
+        <td><a href="apm/06-e4-edit-set-2-actions.pr.html">06-e4-edit-set-2-actions.pr.html</a></td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="note">Durations and span counts from the exported transactions. Each waterfall is a static export of the matching monitoring transaction. Rows marked <span class="pill">incomplete</span> have fewer indexed span docs than <span class="mono">span_count.started</span> (not-indexed / orphans — see page banner).</p>
+</main>
+</body>
+</html>
