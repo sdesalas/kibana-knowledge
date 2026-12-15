@@ -190,6 +190,8 @@ If you already have a Kibana checkout of `main`, `jq -r .version package.json` p
 
 `GET /v1/versions/${SNAP}/builds` returns many build ids. Fetch a few until `.build.start_time` is the day you want, then use that build’s `.build.projects.kibana.commit_hash`. Confirm the image with `docker manifest inspect`.
 
+The unified feed can lag by days (9.7.0 stopped at Dec 10 while main kept moving). If no build matches, use the Kibana-only feed: `curl -sS https://artifacts-snapshot.elastic.co/kibana/latest/9.7.0-SNAPSHOT.json | jq -r .manifest_url`, then `.projects.kibana.commit_hash` from that manifest. The `kibana-cloud:<snap>-<sha>` image usually exists for it; `docker manifest inspect` to confirm, and `git log` the SHA to check its date and distance from the PR base.
+
 ### A released version
 
 Use the non-SNAPSHOT version string as `STACK_VERSION` (e.g. `9.5.4`). **Do not** set `--kb-docker-image` / `KIBANA_DOCKER_IMAGE` — ECH serves the released stack. `kibana-ci/kibana-cloud:<version>-<sha>` tags usually do not exist for releases.
@@ -229,6 +231,15 @@ docker manifest inspect "$IMAGE"
 ```
 
 If inspect fails: either the cloud image job has not finished, or the published tag is an older commit on the PR — dig the real tag out of Buildkite, then re-inspect.
+
+Getting it from Buildkite with `bk` (build number is in `gh pr checks <n>` under `kibana-ci`; PR must have the `ci:build-cloud-image` label):
+
+```bash
+bk build view <build> --pipeline kibana-pull-request | jq -r '.jobs[] | select(.name=="Build Cloud Image") | .id'
+bk job log <job-id> --pipeline kibana-pull-request --build-number <build> --no-timestamps | rg -o "docker\.elastic\.co/kibana-ci/[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+"
+```
+
+The log prints `kibana-cloud:`, but the PR image was published under `kibana-cloud-pr:` with the same tag. Inspect both repos and use the one that exists.
 
 ## 5. Create a deployment
 
@@ -274,7 +285,7 @@ These are examples, not a required pair.
 | One PR | `<user>.pr.<number>.<slug>` | that PR’s published `kibana-cloud` commit |
 | Extra compare | whatever you will recognise in APM | same plan/region as the others |
 
-Create as many as needed. Each name becomes `elastic.apm.environment` if the plan templates it.
+Create as many as needed. Each name becomes `elastic.apm.environment` if the plan templates it. Pick a readable name before you create (no `#`, include the PR number and a short human slug): it cannot be renamed, only removed and recreated.
 
 After create, QAF prints a describe panel (URLs, versions, build hash). `describe` / `list` also take `--show-credentials` when you need to log in; keep that output in the terminal.
 
