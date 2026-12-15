@@ -36,14 +36,14 @@ Each scenario is one request touching 1,000 detection rules, sent to both deploy
 
 ## Starting state and fixtures
 
-Rule files are in the `kibana-knowledge` repo under `data/rules-import/`, 1,000 enabled rules each. Each file also contains the connector its rules use.
+Rule files are in the `kibana-knowledge` repo under [`data/rules-import/`](https://github.com/sdesalas/kibana-knowledge/tree/main/data/rules-import), 1,000 enabled rules each. Each file also contains the connector its rules use.
 
 | File | Used for | Actions per rule |
 |---|---|---|
-| `1000enabled.rules+connector-email-smtp.ndjson` | 1 (the import itself) | email |
-| `1000enabled.rules+2connectors-email-smtp-cases.ndjson` | 2 (the import itself) | email + cases |
-| `1000enabled.rules+connector-serverlog.ndjson` | loaded as the starting rules for 3-5 | server-log |
-| `1000enabled.rules+2connectors-serverlog-cases.ndjson` | loaded as the starting rules for 6 | server-log + cases |
+| [`1000enabled.rules+connector-email-smtp.ndjson`](https://github.com/sdesalas/kibana-knowledge/blob/main/data/rules-import/1000enabled.rules%2Bconnector-email-smtp.ndjson) | 1 (the import itself) | email |
+| [`1000enabled.rules+2connectors-email-smtp-cases.ndjson`](https://github.com/sdesalas/kibana-knowledge/blob/main/data/rules-import/1000enabled.rules%2B2connectors-email-smtp-cases.ndjson) | 2 (the import itself) | email + cases |
+| [`1000enabled.rules+connector-serverlog.ndjson`](https://github.com/sdesalas/kibana-knowledge/blob/main/data/rules-import/1000enabled.rules%2Bconnector-serverlog.ndjson) | loaded as the starting rules for 3-5 | server-log |
+| [`1000enabled.rules+2connectors-serverlog-cases.ndjson`](https://github.com/sdesalas/kibana-knowledge/blob/main/data/rules-import/1000enabled.rules%2B2connectors-serverlog-cases.ndjson) | loaded as the starting rules for 6 | server-log + cases |
 
 The edit scenarios start from server-log rules because the email connector in the scenario 1 and 2 files has empty secrets, which bulk edit rejects when validating actions. Loading the starting rules is not timed.
 
