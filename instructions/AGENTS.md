@@ -27,7 +27,7 @@ There is a large number of commits so avoid `git log --all` when loading git com
 
 The knowledgebase is located in ~/Code/sdesalas/kibana-knowledge, symlinked as ./.knowledge or ./knowledge in certain repositories.
 
-It is deployed as a repo in github under https://github.com/sdesalas/kibana-knowledge. You may use this as a resource to add relevant inline links to existing knowledgebase md files and give the reader some context when writing other documents.
+It is hosted on GitHub at https://github.com/sdesalas/kibana-knowledge. When writing other documents, use it as a resource to add relevant inline links to existing knowledgebase md files and give the reader some context. Link using `https://github.com/sdesalas/kibana-knowledge/blob/main/<path>`.
 
 ## Writing MD files and other documents
 
