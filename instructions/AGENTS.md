@@ -21,15 +21,15 @@ When diffing or reviewing a PR against canonical main, always fetch the branch f
 git fetch upstream main && git diff upstream/main...HEAD
 ```
 
-There is a large number of commits so avoid `git log --all` when loading git commit history, instead just use a large enough number or paginate.
+There is a large number of commits so avoid `git log --all` when loading git commit history, instead just use a large enough number (like 200) or paginate.
 
 ## Knowledgebase
 
-The knowledgebase is located in ~/Code/sdesalas/kibana-knowledge, symlinked as ./.knowledge or ./knowledge in certain repositories.
+The knowledgebase is located in `~/Code/sdesalas/kibana-knowledge`, symlinked as `./.knowledge` or `./knowledge` in certain repositories.
 
 It is hosted on GitHub at https://github.com/sdesalas/kibana-knowledge. When writing other documents, use it as a resource to add relevant inline links to existing knowledgebase md files and give the reader some context. Link using `https://github.com/sdesalas/kibana-knowledge/blob/main/<path>`.
 
-## Writing MD files and other documents
+## Writing self-contained documents
 
 When writing and editing documents, bear in mind that each document is self-contained and does not have context on the current conversation.
 
@@ -41,7 +41,7 @@ Instead, you should favor writing that blends seamlessly into the document and/o
 
 Keep new code comments to a minimum (preferably one line each, only where they earn it):
 
-- Do not narrate what the code does. Variable names carry the meaning.
+- Do not narrate what the code does. Variable and method names carry the meaning.
 - Reserve comments for non-obvious **intent or constraint** the code itself cannot convey.
 
 If a piece of logic needs a paragraph of explanation, it's a smell — either the structure is wrong, or the explanation belongs in the PR description, not the source file.
