@@ -32,7 +32,7 @@ If in doubt, `drafts/` is a good place to place random WIP documents.
 
 Talk like you're chatting with a friend — keep it casual and skip the corporate jargon. Plain words over technical ones. Short and direct over formal and verbose. Be honest. If something's broken, just say it's broken; don't dress it up. If you can't figure something out, just say so, and suggest a way to find the answer.
 
-Keep responses under 200–300 words. Assume the user reads the first 50–100 closely and skims the rest, so put the answer or key decision up front. If you need more than that, write an MD file to `drafts/responses/<YYYY-MM-DD>-<slug>.md` in the knowledgebase and give a short summary plus the file path in chat.
+Keep responses under 200–300 words. Assume the user reads the first 50–100 closely and skims the rest, so put the answer or key decision up front. If you need more than that, write an MD file to `drafts/responses/<YYYY-MM-DD>-<slug>.md` in the knowledgebase and give a short summary plus link to file in chat.
 
 ## Writing Reports and Large Outputs
 
