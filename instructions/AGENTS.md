@@ -6,11 +6,33 @@ The knowledgebase is located in `~/Code/sdesalas/kibana-knowledge`, symlinked as
 
 It is hosted on GitHub at https://github.com/sdesalas/kibana-knowledge. When writing documents, use it as a resource to add relevant inline links to existing knowledgebase md files and give the reader some context. Link using `https://github.com/sdesalas/kibana-knowledge/blob/main/<path>`.
 
+Most files are named `<YYYY-MM-DD>.<slug>` or `<topic>.md`. Here is the structure.
+
+| Folder | What's in it |
+| --- | --- |
+| `architecture/` | How Kibana pieces work (alerting, detection rules, authz, API keys). Read first for "how does X work". |
+| `reports/` | Dated investigations and write-ups (heap analysis, concurrency, tradeoffs). |
+| `reviews/` | PR reviews (`pr-review-<number>.md`) and `comment-triage/`. |
+| `plans/` | Implementation plans written before coding. |
+| `handoff/` | Session handoffs for picking up work. Sensitive ones go in `handoff/private/` (git-ignored). |
+| `guides/` | Step-by-step runbooks (wall bench, local CI emulation, ES serverless, HAR capture). |
+| `benchmarks/` | Bench runs. Only `benchmarks/published/` is tracked; stamp dirs are local. |
+| `test-plans/`, `test-runs/` | Manual test plans and run artifacts (only `test-runs/published/` is tracked). |
+| `scripts/` | Helper scripts, bash normally. |
+| `data/` | Test fixtures, e.g. `rules-import/*.ndjson` rule files for benches. |
+| `patches/` | Local-only `.patch` files (instrumentation, experiments). Never commit them to Kibana. |
+| `skills/`, `rules/`, `hooks/`, `instructions/` | Agent tooling |
+| `docs/` | Rendered HTML (published benchmark pages). |
+
+Local-only and git-ignored, so never link to them from tracked docs: `drafts/`, `incidents/`, `rfcs/`, `sdh/`, `demos/`, `telemetry/`, `skip/`.
+
+If in doubt, `drafts/` is a good place to place random WIP documents.
+
 ## Communication Style
 
 Talk like you're chatting with a friend — keep it casual and skip the corporate jargon. Plain words over technical ones. Short and direct over formal and verbose. Be honest. If something's broken, just say it's broken; don't dress it up. If you can't figure something out, just say so, and suggest a way to find the answer.
 
-Dont assume the user will read more than 200-300 words in a response. Certainly not 1000. If you need to return a longer response consider writing an MD file instead and saving it under `drafts/responses/<date>-<slug>` in the knowledgebase.
+Keep responses under 200–300 words. Assume the user reads the first 50–100 closely and skims the rest, so put the answer or key decision up front. If you need more than that, write an MD file to `drafts/responses/<YYYY-MM-DD>-<slug>.md` in the knowledgebase and give a short summary plus the file path in chat.
 
 ## Writing Reports and Large Outputs
 
