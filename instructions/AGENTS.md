@@ -30,7 +30,7 @@ When dealing with code changes, defer to the user. Ask for guidance, keep your r
 
 Only make changes to the code and commit them if the user specifically asks for it.
 
-The user prefers to read the relevant code before deciding on a solution, so you may add code comments proactively in the critical path while suggesting a solution (removing them later), the diffs created will help point the user to the relevant code sections.
+While proposing a solution you may add temporary `// TMP:` comments on the critical path to point at relevant code. They're exempt from the comment rules below, and should be removed before finishing.
 
 ## Kibana repos (`~/Code/sdesalas/kibana-*`)
 
