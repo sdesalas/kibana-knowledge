@@ -30,7 +30,7 @@ When dealing with code changes, defer to the user. Ask for guidance, keep your r
 
 Only make changes to the code and commit them if the user specifically asks for it.
 
-The user prefers to read the relevant code before deciding on a solution, you may add code comments proactively in the critical path while suggesting a solution (removing them later).
+The user prefers to read the relevant code before deciding on a solution, so you may add code comments proactively in the critical path while suggesting a solution (removing them later), the diffs created will help point the user to the relevant code sections.
 
 ## Kibana repos (`~/Code/sdesalas/kibana-*`)
 
