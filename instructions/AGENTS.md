@@ -16,11 +16,11 @@ Most files are named `<YYYY-MM-DD>.<slug>` or `<topic>.md`. Here is the structur
 | `plans/` | Implementation plans written before coding. |
 | `handoff/` | Session handoffs for picking up work. Sensitive ones go in `handoff/private/` (git-ignored). |
 | `guides/` | Step-by-step runbooks (wall bench, local CI emulation, ES serverless, HAR capture). |
+| `patches/` | Git diff `.patch` files (instrumentation, experiments). |
 | `benchmarks/` | Bench runs. Only `benchmarks/published/` is tracked; stamp dirs are local. |
-| `test-plans/`, `test-runs/` | Manual test plans and run artifacts (only `test-runs/published/` is tracked). |
+| `test-plans/`, `test-runs/` | Manual test plans and run artifacts. |
 | `scripts/` | Helper scripts, bash normally. |
 | `data/` | Test fixtures, e.g. `rules-import/*.ndjson` rule files for benches. |
-| `patches/` | Local-only `.patch` files (instrumentation, experiments). Never commit them to Kibana. |
 | `skills/`, `rules/`, `hooks/`, `instructions/` | Agent tooling |
 | `docs/` | Rendered HTML (published benchmark pages). |
 
