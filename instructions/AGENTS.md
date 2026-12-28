@@ -79,3 +79,7 @@ If a piece of logic needs a paragraph of explanation, it's a smell — either th
 ## Type checks
 
 Type checking the security_solution plugin consumes a lot of CPU and can lock up the machine. Use low CPU via `nice -n 19`.
+
+## Long-running commands (benchmarks, test runs, long scripts)
+
+In Cursor / Grok Build, anything started with `nohup ... &` (or just `&`) inside a Shell tool call is killed when that call returns. The command looks started, then silently dies a few seconds later. Run it as the tool's own background task instead: Shell with `block_until_ms: 0`, the command in the foreground, and output redirected to a log file. Wait with `AwaitShell` (optionally with a `pattern`), not `sleep` in the shell.
