@@ -17,7 +17,7 @@ This bench answers two questions:
 1. **No regression:** at sizes `main` can handle, is the PR as fast as `main`, and does it use no more heap?
 2. **New limits:** how far can the PR go (5,000 → 7,500 → 10,000 rules) on 1 GB before it slows down badly, times out or runs out of heap?
 
-Per step it records wall time, HTTP status, rule counts, peak heap during the step, and whether Kibana restarted.
+Per step it records wall time, HTTP status, rule count, whether Kibana restarted, and heap and RSS from Kibana's APM agent sampled every 500 ms (heap before, peak heap, heap after and peak RSS).
 
 Expect ~15 minutes for Part 1 and ~45–65 minutes for Part 2 on ECH (seeding a 2,500-rule part takes ~20 s; the 10,000-rule steps take ~100–135 s each).
 
@@ -82,40 +82,43 @@ A curl error such as `Empty reply from server` at ~120 s, with no restart, is Ki
 
 ### What to look for in heap
 
-**Where the memory goes.** `main` loads every matched rule in full up front and keeps it for the whole request. Alerting then returns a second full copy of every processed rule, and the response adds an API-shaped copy plus one JSON string. The PR keeps only one batch of 1,000 full rules at a time. What still grows with the rule count is the API-shaped results and the JSON string, because the response format didn't change.
+**Where the memory goes.** `main` loads every matched rule in full up front and keeps it for the whole request. Alerting then returns a second full copy of every processed rule, and the response adds an API-shaped copy plus one JSON string of the whole body. The PR keeps only one batch of 1,000 full rules at a time, and streams the response: it serialises the body with empty rule lists, then writes the rules out one at a time, so the full JSON never exists as one string. What still grows with the rule count is the API-shaped results held for the response (~13 KB per rule for delete).
 
-**Baseline from the issue.** [This comment](https://github.com/elastic/kibana/issues/304647#issuecomment-7160807489) measured a delete of 4,000 rules on `main`: local dev mode, 900 MB heap cap, a 100 ms in-process sampler, and a forced GC at each step. Per rule, the up-front fetch and the accumulated deleted rules each retain about 13–15 KB. Retained heap grew ~115 MB over 4,000 rules. Each 1,000-rule chunk peaked 135–230 MB above that retained heap. This bench can't reproduce those numbers: it needs a patched Kibana, and it gets 5 s samples instead of 100 ms. Use them for the scale of things, not as figures to compare against.
+**Baseline from the issue.** [This comment](https://github.com/elastic/kibana/issues/304647#issuecomment-7160807489) measured a delete of 4,000 rules on `main`: local dev mode, 900 MB heap cap, a 100 ms in-process sampler, and a forced GC at each step. Per rule, the up-front fetch and the accumulated deleted rules each retain about 13–15 KB. Retained heap grew ~115 MB over 4,000 rules. Each 1,000-rule chunk peaked 135–230 MB above that retained heap. This bench can't reproduce those numbers: ECH has no forced GC, and APM samples every 500 ms rather than 100 ms. Use them for the scale of things, not as figures to compare against.
 
 **Expected, Part 1 (`main` vs PR):**
 
 | Step | Expectation | Why |
 |---|---|---|
-| P1, P2 (1,000) | Same heap on both | A single batch. The PR only adds an ids-only search. |
+| P1, P2 (1,000) | Same heap and time on both | A single batch. The PR only adds an ids-only search. |
 | P3 (2,000) | PR the same or a bit lower | `main` holds all 2,000 full rules. The PR holds 1,000 at a time. |
-| P4, P5 (2,500) | `main` fails but still spikes. PR passes, with a similar or lower peak. | `main` loads and validates all 2,500 rules before alerting rejects more than 1,000 ids. |
-| P6 (2,500) | PR lower, by roughly 35–75 MB | `main` keeps the full fetch and the deleted rules (~13–15 KB per rule each, so ~35 MB each at 2,500). |
+| P4 (2,500) | `main` returns 400 within ~2 s. PR passes. | `main` rejects an enable of more than 1,000 rules up front. |
+| P5 (2,500) | `main` fails, and on 1 GB it may restart Kibana. PR passes. | Disable isn't rejected up front on `main`: it runs for ~20 s first. A restart here is a result, not a broken bench. |
+| P6 (2,500) | PR peak heap the same or lower. PR may be slower. | `main` keeps the full fetch and the deleted rules (~13–15 KB per rule each). The PR deletes in three batches of fetch-then-delete instead of one call. |
 
 At 2,500 rules, the per-batch spike (~150–250 MB) is similar on both stacks and can hide the difference. A PR that matches `main` at P6 is still a pass. A PR clearly **higher** than `main` on any step is a red flag.
 
 **Expected, Part 2 (PR only):**
 
-- Peak heap grows slowly and roughly linearly with the rule count: only the API-shaped results and the JSON string scale with size, not the full rules.
-- Edit and delete peaks are higher than enable and disable at the same size, because their results carry more per rule.
-- L10-3 (dry run) should barely move the heap. It keeps counts only.
+- Peak heap stays roughly flat as the rule count grows (~650–750 MB on an 824 MB heap). The per-batch work dominates, and the streamed response adds little.
+- Heap after each step drops back to the same level as before it, at every size.
+- Time grows linearly: ~10–13 s per 1,000 rules on 1 GB, so the 10,000-rule steps take ~100–135 s.
+- L10-3 (dry run) is far faster than L10-4: it writes nothing and returns counts only.
+- RSS sits close to 1 GB during the larger steps.
 
 **Red flags:**
 
-- Any restart (`restarted=yes`), or an `http=000` poll during a step: an out-of-memory crash.
-- A peak within ~10% of `heap_limit_mb`: close to crashing, even if the step passed.
-- A jump in peak between sizes, much bigger than the size increase, instead of steady growth.
-- `heap_before` creeping up from step to step on either stack: something is retained after the request ends.
-- `rss_mb` in `heap.tsv` approaching the container's 1 GB, even with the heap under its limit: the container can be OOM-killed on RSS alone.
+- Any restart (`restarted=YES` in `steps.tsv`), or an `http=000` or `503` poll during a step.
+- A peak heap within ~10% of the V8 heap limit (`heap_limit_mb`, 824 MB on 1 GB): close to crashing, even if the step passed.
+- A jump in peak between sizes, much bigger than the size increase, instead of a flat line.
+- Heap after creeping up from step to step: something is retained after the request ends.
+- RSS peak well past ~1,050 MB. On 1 GB ECH, RSS has reached ~1,050 MB without the container being killed, but the real container limit isn't known, so the container may be killed on RSS alone with heap to spare.
 
 **Caveats:**
 
-- Kibana refreshes heap every 5 s, so the peak is a lower bound. Steps under ~10 s get only one or two samples. Compare trends across steps and sizes, not single numbers.
-- `heap_before` can be higher than the peak when garbage from the previous import is collected during the step. That's GC timing, not a bug.
-- Heap after GC (what's still reachable) can't be measured on ECH. Leave it out rather than estimate it.
+- APM samples every 500 ms, so the peak is a lower bound, and steps under ~2 s get only a few samples. Compare trends across steps and sizes, not single numbers.
+- Heap before can be inflated by garbage left from the previous import or step, which then gets collected during the step. Compare peak and after across steps rather than the Δ columns alone.
+- Heap after isn't reachable heap: ECH has no forced GC. It's the lowest sample 15–28 s after the step, once GC has had a chance to run.
 
 ---
 
@@ -123,13 +126,13 @@ At 2,500 rules, the per-batch spike (~150–250 MB) is similar on both stacks an
 
 - **Two ECH deployments** on the QAF plan `sdesalas3_security_oom_testing` (1 GB Kibana, `gcp-us-west2`, no autoscaling). One runs a `main` image, the other the PR image. Same plan, same size, so they compare.
 - The plan's Kibana `user_settings_yaml` must include `xpack.siem.maxRuleImportPayloadBytes: 26214400` (25 MiB). A 2,500-rule fixture is ~21 MB. Without it, seeding fails.
-- Optional, for traces: the plan's `elastic.apm.*` block points at a live monitoring cluster, and `~/config/apm.creds` holds that cluster's ES creds. Not needed for wall time or heap: this bench reads heap from Kibana's own `/api/status`.
+- **APM at 500 ms (required for memory).** The plan's Kibana `user_settings_yaml` must point Kibana's APM agent at a live monitoring cluster, with `elastic.apm.metricsInterval: 500ms`. Each deployment must report a different `service.environment` (set by `elastic.apm.environment`). `~/config/apm.creds` holds the monitoring cluster's Elasticsearch URL and credentials as `APM_ES_URL=…`, `APM_ES_USER=…` and `APM_ES_PASSWORD=…`. Without APM the only memory data is `/api/status`, which Kibana refreshes every 5 s, and that misses most peaks.
 - Vault OIDC + `~/.elastic/cloud.json` are the user's job. Never invent Cloud API keys or passwords.
 - Start from **fresh** deployments, or ones with ≤ 2,500 rules. The pre-wipe deletes every rule, and on `main` that alone OOMs above ~4,000.
 
 Suggested line to the user before creating anything:
 
-> Need Vault/Cloud auth working, and plan `sdesalas3_security_oom_testing` with the 25 MiB import limit. APM is optional. OK to create two fresh deployments (main + PR)?
+> Need Vault/Cloud auth working, and plan `sdesalas3_security_oom_testing` with the 25 MiB import limit and APM at `metricsInterval: 500ms`, plus `~/config/apm.creds` for the monitoring cluster. OK to create two fresh deployments (main + PR)?
 
 Requires on PATH: `bash`, `curl`, `jq`, `python3`, `qaf`, `docker` (manifest inspect). Optional: `gh`.
 
@@ -152,7 +155,7 @@ BENCH_ROOT="$GUIDE_DIR/../benchmarks"              # run output (local only, not
 | Source fixture | `$DATA/1000disabled-rules.ndjson` (1,000 disabled rules) |
 | Generated fixtures (§ 2) | `$DATA/2500disabled-rules.part{1..4}.ndjson` |
 | Run output | `$BENCH_ROOT/<UTC>.bulk-batching-<shortsha>/` |
-| Templates in this file | `gen_rule_parts.py` (§ 2), `sample_status.sh` (§ 3), `run_bench.sh` (§ 4) |
+| Templates in this file | `gen_rule_parts.py` (§ 2), `sample_status.sh` (§ 3), `run_bench.sh` (§ 4), `apm_heap.py` and `plot_heap.py` (§ 6) |
 
 The existing drivers read `TARGETS` from `PARALLEL_ENV_FILE`. Each entry is `"user:password|https://kibana-url"`; several entries run in parallel.
 
@@ -237,7 +240,7 @@ Sanity: `PARALLEL_ENV_FILE="$RESULTS/env.both.sh" "$SCRIPTS/check_instances.sh"`
 
 ### Write the scripts from this guide
 
-§ 2–4 hold three templates. This copies them into `$RESULTS` exactly as written:
+§ 2–4 and § 6 hold five templates. This copies them into `$RESULTS` exactly as written:
 
 ```bash
 python3 - "$GUIDE_DIR/bulk_action_batching_bench.md" "$RESULTS" <<'PY'
@@ -255,6 +258,8 @@ for name, section, start in [
     ("gen_rule_parts.py", "## 2. Fixtures", "#!/usr/bin/env python3"),
     ("sample_status.sh", "## 3. Heap and restart sampler", "#!/usr/bin/env bash"),
     ("run_bench.sh", "## 4. Driver", "#!/usr/bin/env bash"),
+    ("apm_heap.py", "## 6. Memory from APM", '#!/usr/bin/env python3\n"""Pulls'),
+    ("plot_heap.py", "## 6. Memory from APM", '#!/usr/bin/env python3\n"""Plots'),
 ]:
     path = os.path.join(out, name)
     open(path, "w").write(block(section, start))
@@ -262,6 +267,7 @@ for name, section, start in [
     print(path)
 PY
 bash -n "$RESULTS/run_bench.sh" && bash -n "$RESULTS/sample_status.sh" \
+  && python3 -m py_compile "$RESULTS/apm_heap.py" "$RESULTS/plot_heap.py" \
   && grep -q 'summarize()' "$RESULTS/run_bench.sh" && echo OK
 ```
 
@@ -330,7 +336,7 @@ Expect ~21 MiB per part. Don't commit the parts (84 MiB, regenerated in seconds)
 
 Write `$RESULTS/sample_status.sh` and `chmod +x` it. The driver starts it in the background and stops it at the end.
 
-It polls `GET /api/status` on every target and appends one row per target to `heap.tsv`. Kibana refreshes these metrics every `ops.interval` (5 s by default), so polling faster adds nothing, and the peak heap is only accurate to ±5 s. A failed poll (`http=000`), a `pid` change or an `uptime_ms` drop means Kibana went down or restarted.
+It polls `GET /api/status` on every target and appends one row per target to `heap.tsv`. Its job is **restart detection**: a failed poll (`http=000` or `503`), a `pid` change or an `uptime_ms` drop means Kibana went down or restarted. It also records heap and RSS, but Kibana refreshes these every `ops.interval` (5 s by default), so they only serve as a backup. The memory figures in `SUMMARY.md` come from APM (§ 6).
 
 ```bash
 #!/usr/bin/env bash
@@ -392,9 +398,11 @@ Knobs (environment variables):
 | `ENV_PR` | `env.pr.sh` | Target for Part 2 (PR only). Relative paths resolve from `$RESULTS` |
 | `RUN_PARTS` | `1 2` | Which parts to run |
 | `SEED_SPLIT` | `1` | Import each 2,500-rule part in N chunks. Use `2` when the import limit is below ~22 MB (local dev default is 10–20 MiB) |
-| `COOLDOWN` | `15` | Seconds to wait after each step, so heap settles and the next step's peak isn't mixed with this one's |
+| `COOLDOWN` | `30` | Seconds to wait after each step. Heap settles, and § 6 reads "heap after" 15–28 s after the step ends, before the next step starts |
 
-Only steps are timed. Seeds and wipes are logged but not timed. A step's peak heap is the highest sample from its start until 5 s after it ends (one sampling interval).
+Only steps are timed. Seeds and wipes are logged but not timed. After each step the driver speaks the result for each stack (HTTP code and seconds) through `skills/notify-when-done/scripts/notify.sh` in the knowledge base, if it exists, and logs it to `driver.log` either way.
+
+`steps.tsv` (from `summarize`) uses the `/api/status` samples: its `restarted` column is the one to trust. Its `heap_peak_mb` is the highest 5 s sample from the step's start until 5 s after it ends, which is a rough backup for the APM numbers.
 
 ```bash
 #!/usr/bin/env bash
@@ -408,7 +416,7 @@ ENV_BOTH="$(cd "$RESULTS" && realpath "${ENV_BOTH:-env.both.sh}")"
 ENV_PR="$(cd "$RESULTS" && realpath "${ENV_PR:-env.pr.sh}")"
 RUN_PARTS="${RUN_PARTS:-1 2}"
 SEED_SPLIT="${SEED_SPLIT:-1}"
-COOLDOWN="${COOLDOWN:-15}"
+COOLDOWN="${COOLDOWN:-30}"
 cd "$SCRIPTS"
 
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$RESULTS/driver.log"; }
@@ -443,6 +451,7 @@ step() {
   printf '%s\t%s\t%s\t%s\n' "$id" "$from" "$to" "$notes" >>"$RESULTS/windows.tsv"
   record "$id" "$logfile"
   log "END $id  $(grep -hE '<- HTTP|curl' "$logfile" | cut -c1-160 | tr '\n' ' ')"
+  notify "$id done. $(awk -F'\t' -v s="$id" '$1 == s { stack = ($2 ~ /^main/) ? "main" : "PR"; printf "%s %s in %s seconds. ", stack, $3, $4 }' "$RESULTS/timings.tsv")"
   sleep "$COOLDOWN"
 }
 
@@ -562,9 +571,9 @@ Outputs in `$RESULTS`:
 
 | File | Contents |
 |---|---|
-| `steps.tsv` | **The result table**: one row per step and target — HTTP, seconds, rules count, heap before, peak heap, heap limit, restarted |
+| `steps.tsv` | One row per step and target: HTTP, seconds, rules count, heap limit, **restarted**, plus rough 5 s heap figures |
 | `timings.tsv` | Raw per-target results parsed from each step log |
-| `windows.tsv` | UTC start/end per step (for APM digs) |
+| `windows.tsv` | UTC start/end per step, which § 6 uses to pull APM samples |
 | `heap.tsv` | Every `/api/status` sample |
 | `logs/<step>.log`, `logs/seed-part<N>-<time>.log`, `logs/wipe.log` | Raw driver output |
 | `driver.log`, `DONE.txt` | Progress; `DONE.txt` appears when finished |
@@ -575,19 +584,239 @@ Outputs in `$RESULTS`:
 
 Do **not** `nohup ./run_bench.sh &` or `disown` from a short agent shell: the parent exits and the driver dies mid-step.
 
-Run it as the agent's long-lived background command (`block_until_ms: 0`), then watch `driver.log`:
+Before launching, confirm APM is sampling every 0.5 s on both deployments (§ 6, `--check`).
+
+Run it as the agent's long-lived background command (Cursor: `block_until_ms: 0`; Claude Code: `run_in_background`), then watch `driver.log`:
 
 ```bash
 cd "$RESULTS" && ./run_bench.sh 2>&1 | tee ./run.out
 ```
 
-A hung step is left to finish; never kill it. Done when `DONE.txt` exists and the process exits 0.
+A hung step is left to finish; never kill it. Done when `DONE.txt` exists and the process exits 0. Then pull the memory numbers (§ 6).
 
-Order matters on ECH: Part 1 first (both stacks), then Part 2 (PR only). If `main` restarts during Part 1, wait for it to come back and note it in `SUMMARY.md`. That's the issue reproducing, and is a result too.
+Order matters on ECH: Part 1 first (both stacks), then Part 2 (PR only). If `main` restarts during Part 1, the driver carries on: Part 2 only touches the PR. Note the restart in `SUMMARY.md`; it's a result too.
 
 ---
 
-## 6. Local dry run (check the guide works before spending ECH time)
+## 6. Memory from APM — `apm_heap.py` and `plot_heap.py`
+
+Every heap and RSS figure in `SUMMARY.md` comes from Kibana's APM agent, which reports `nodejs.memory.heap.used.bytes` and `system.process.memory.rss.bytes` every 500 ms to the monitoring cluster (index `metrics-apm*`). The scripts read it from there, using `~/config/apm.creds` (see Prerequisites).
+
+`apm_heap.py` needs each deployment's APM `service.environment` in `APM_ENV_MAIN` and `APM_ENV_PR`. List the values reporting right now with `--envs`. Then, before launching the driver, check the spacing with `--check`. The median gap must be ~0.5 s for both; if it's ~10 s or more, `metricsInterval` isn't live yet, so restart that Kibana.
+
+```bash
+cd "$RESULTS"
+python3 apm_heap.py --envs                                     # service.environment values seen in the last 10 min
+export APM_ENV_MAIN=<main env> APM_ENV_PR=<pr env>
+python3 apm_heap.py --check                                    # median gap per deployment, want ~0.5 s
+```
+
+After `DONE.txt` appears, wait ~1 minute for the last samples to be indexed, then:
+
+```bash
+python3 apm_heap.py                                            # writes apm_steps.tsv and apm_heap.tsv
+column -t -s $'\t' apm_steps.tsv
+uv run --with matplotlib python3 plot_heap.py                  # writes heap_part1.png and heap_part2.png
+```
+
+For each step in `windows.tsv`, `apm_heap.py` reads samples from 45 s before to 45 s after. Part 1 steps (`P…`) read both deployments, Part 2 steps (`L…`) only the PR.
+
+| Column in `apm_steps.tsv` | Meaning |
+|---|---|
+| `heap_start_mb` | Median heap in the 10 s before the step |
+| `heap_peak_mb` | Highest heap from the step's start until 2 s after the response |
+| `delta_peak_mb` | Peak minus start |
+| `heap_after_mb` | Lowest heap 15 s to `COOLDOWN − 2` s after the step (no forced GC on ECH) |
+| `delta_after_mb` | After minus start |
+| `rss_peak_mb` | Highest RSS during the step |
+| `samples` | Samples during the step; ~2 per second |
+
+`apm_heap.tsv` holds every sample (step, stack, UTC, seconds from the step's start, heap, RSS). `plot_heap.py` draws it as two charts, one per part, with heap above RSS, a dotted line at the heap limit and at 1,024 MB RSS, and each step shaded and labelled.
+
+```python
+#!/usr/bin/env python3
+"""Pulls APM heap and RSS around each step in windows.tsv; writes apm_steps.tsv and apm_heap.tsv."""
+import base64
+import csv
+import json
+import os
+import statistics
+import sys
+import urllib.request
+from datetime import datetime, timedelta
+
+root = os.path.dirname(os.path.abspath(__file__))
+creds = {}
+for line in open(os.path.expanduser(os.environ.get("APM_CREDS", "~/config/apm.creds"))):
+    if "=" in line and not line.lstrip().startswith("#"):
+        key, value = line.strip().split("=", 1)
+        creds[key] = value.strip("'\"")
+auth = "Basic " + base64.b64encode(f"{creds['APM_ES_USER']}:{creds['APM_ES_PASSWORD']}".encode()).decode()
+pad = timedelta(seconds=45)
+after_end = timedelta(seconds=int(os.environ.get("COOLDOWN", "30")) - 2)
+mb = 1048576
+
+
+def search(body):
+    req = urllib.request.Request(
+        f"{creds['APM_ES_URL'].rstrip('/')}/metrics-apm*/_search",
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json", "authorization": auth},
+    )
+    return json.load(urllib.request.urlopen(req, timeout=60))
+
+
+def ts(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def samples(env, gte, lte):
+    hits = search({
+        "size": 2000,
+        "sort": [{"@timestamp": "asc"}],
+        "_source": False,
+        "fields": ["@timestamp", "nodejs.memory.heap.used.bytes", "system.process.memory.rss.bytes"],
+        "query": {"bool": {"filter": [
+            {"term": {"service.environment": env}},
+            {"exists": {"field": "nodejs.memory.heap.used.bytes"}},
+            {"range": {"@timestamp": {"gte": gte, "lte": lte}}},
+        ]}},
+    })["hits"]["hits"]
+    rows = []
+    for hit in hits:
+        fields = hit["fields"]
+        rss = fields.get("system.process.memory.rss.bytes", [None])[0]
+        rows.append((ts(fields["@timestamp"][0]), fields["nodejs.memory.heap.used.bytes"][0] / mb, rss / mb if rss else None))
+    return rows
+
+
+if sys.argv[1:] == ["--envs"]:
+    result = search({
+        "size": 0,
+        "query": {"bool": {"filter": [
+            {"exists": {"field": "nodejs.memory.heap.used.bytes"}},
+            {"range": {"@timestamp": {"gte": "now-10m"}}},
+        ]}},
+        "aggs": {"envs": {"terms": {"field": "service.environment", "size": 50}}},
+    })
+    for bucket in result["aggregations"]["envs"]["buckets"]:
+        print(f"{bucket['key']}\t{bucket['doc_count']} samples")
+    sys.exit()
+
+envs = {"main": os.environ["APM_ENV_MAIN"], "pr": os.environ["APM_ENV_PR"]}
+
+if sys.argv[1:] == ["--check"]:
+    for stack, env in envs.items():
+        times = [t for t, _, _ in samples(env, "now-3m", "now")]
+        gaps = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
+        median = f"{statistics.median(gaps):.1f}" if gaps else "-"
+        print(f"{stack}\t{env}\t{len(times)} samples in 3 min\tmedian gap {median} s")
+    sys.exit()
+
+fmt = lambda v: f"{v:.0f}" if v is not None else "-"
+diff = lambda a, b: f"{a - b:+.0f}" if a is not None and b is not None else "-"
+series = open(f"{root}/apm_heap.tsv", "w")
+print("step\tstack\tutc\tt_rel_s\theap_mb\trss_mb", file=series)
+steps = open(f"{root}/apm_steps.tsv", "w")
+cols = ["step", "stack", "samples", "heap_start_mb", "heap_peak_mb", "delta_peak_mb",
+        "heap_after_mb", "delta_after_mb", "rss_peak_mb"]
+print("\t".join(cols), file=steps)
+
+for window in csv.DictReader(open(f"{root}/windows.tsv"), delimiter="\t"):
+    step, start, end = window["step"], ts(window["from_utc"]), ts(window["to_utc"])
+    stacks = envs if step.startswith("P") else {"pr": envs["pr"]}
+    for stack, env in stacks.items():
+        rows = samples(env, (start - pad).isoformat(), (end + pad).isoformat())
+        for t, heap, rss in rows:
+            print(f"{step}\t{stack}\t{t.isoformat()}\t{(t - start).total_seconds():.1f}\t{heap:.0f}\t{fmt(rss)}", file=series)
+        before = [heap for t, heap, _ in rows if start - timedelta(seconds=10) <= t < start]
+        during = [(heap, rss) for t, heap, rss in rows if start <= t <= end + timedelta(seconds=2)]
+        after = [heap for t, heap, _ in rows if end + timedelta(seconds=15) <= t <= end + after_end]
+        base = statistics.median(before) if before else None
+        peak = max((heap for heap, _ in during), default=None)
+        settle = min(after) if after else None
+        rss_peak = max((rss for _, rss in during if rss), default=None)
+        print("\t".join([step, stack, str(len(during)), fmt(base), fmt(peak), diff(peak, base),
+                         fmt(settle), diff(settle, base), fmt(rss_peak)]), file=steps)
+
+series.close()
+steps.close()
+print(open(f"{root}/apm_steps.tsv").read())
+```
+
+```python
+#!/usr/bin/env python3
+"""Plots APM heap and RSS for Part 1 (P steps) and Part 2 (L steps), each step shaded."""
+import csv
+import os
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+HERE = Path(__file__).parent
+HEAP_LIMIT = int(os.environ.get("HEAP_LIMIT", "824"))
+RSS_LINE = 1024
+COLORS = {"main": "#d62728", "pr": "#1f77b4"}
+
+
+def ts(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def rows(name):
+    return list(csv.DictReader(open(HERE / name), delimiter="\t"))
+
+
+def plot(prefix, title, out):
+    windows = [w for w in rows("windows.tsv") if w["step"].startswith(prefix)]
+    if not windows:
+        return
+    origin = ts(windows[0]["from_utc"])
+    series = {}
+    for r in rows("apm_heap.tsv"):
+        if r["step"].startswith(prefix):
+            series.setdefault(r["stack"], {})[r["utc"]] = r
+    fig, (heap, rss) = plt.subplots(2, 1, figsize=(14, 8), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
+    for stack, by_utc in series.items():
+        points = sorted(by_utc.values(), key=lambda r: r["utc"])
+        t = [(ts(r["utc"]) - origin).total_seconds() for r in points]
+        heap.plot(t, [int(r["heap_mb"]) for r in points], ".", ms=1.5, color=COLORS[stack], label=stack)
+        with_rss = [(x, int(r["rss_mb"])) for x, r in zip(t, points) if r["rss_mb"] != "-"]
+        if with_rss:
+            rss.plot(*zip(*with_rss), ".", ms=1.5, color=COLORS[stack], label=stack)
+    for w in windows:
+        start = (ts(w["from_utc"]) - origin).total_seconds()
+        end = (ts(w["to_utc"]) - origin).total_seconds()
+        for ax in (heap, rss):
+            ax.axvspan(start, end, color="grey", alpha=0.12)
+        heap.text((start + end) / 2, HEAP_LIMIT - 40, w["step"], ha="center", fontsize=8)
+    heap.axhline(HEAP_LIMIT, color="black", ls=":", lw=1)
+    heap.text(0, HEAP_LIMIT + 6, f"V8 heap limit {HEAP_LIMIT} MB", fontsize=9)
+    rss.axhline(RSS_LINE, color="black", ls=":", lw=1)
+    rss.text(0, RSS_LINE + 6, f"{RSS_LINE} MB", fontsize=9)
+    heap.set_ylabel("heap used (MB)")
+    heap.set_title(title)
+    heap.legend(loc="lower right", markerscale=6)
+    heap.grid(alpha=0.3)
+    rss.set_ylabel("RSS (MB)")
+    rss.set_xlabel("seconds since the part's first step")
+    rss.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(HERE / out, dpi=120)
+    print(HERE / out)
+
+
+plot("P", "Part 1, 2,500 rules: main vs PR (APM, 500 ms samples, shaded = step in flight)", "heap_part1.png")
+plot("L", "Part 2, PR only, 5,000 to 10,000 rules (APM, 500 ms samples, shaded = step in flight)", "heap_part2.png")
+```
+
+---
+
+## 7. Local dry run (check the guide works before spending ECH time)
 
 Any local Kibana works. The numbers mean nothing (dev mode, no 1 GB heap cap); the point is to catch broken steps. Part 1 + Part 2 take ~15 minutes locally.
 
@@ -603,51 +832,57 @@ cd "$RESULTS" && ENV_BOTH=env.local.sh ENV_PR=env.local.sh SEED_SPLIT=2 ./run_be
 - `SEED_SPLIT=2` because local `xpack.securitySolution.maxRuleImportPayloadBytes` is usually 10–20 MiB, below one 21 MiB part.
 - Part 1 runs against one target locally, so there's no `main` side to compare with.
 - Expect every step `200` with the step's rule count, and `restarted=no`.
+- There's no APM locally, so skip § 6. `steps.tsv` is enough to catch broken steps.
 
 ---
 
-## 7. After the run — `SUMMARY.md`
+## 8. After the run — `SUMMARY.md`
 
-Write `$RESULTS/SUMMARY.md`. It must stand alone: a reader shouldn't need this guide.
+Write `$RESULTS/SUMMARY.md` section by section, as the numbers come in. It must stand alone: a reader shouldn't need this guide, the conversation that produced it, or the run folder's other files.
 
-Required sections:
+Sources: `apm_steps.tsv` for heap and RSS, `steps.tsv` for HTTP, seconds, rule count and restarts, `windows.tsv` for the run window.
 
-1. **Title** and one line of scope (main vs PR #312706, 1 GB ECH).
-2. **Targets**: deployment names, Kibana hosts (no passwords), both image SHAs, plan name, heap limit from `steps.tsv`, and the run window (first and last rows of `windows.tsv`).
-3. **Scenarios**: copy the Part 1 and Part 2 tables from this guide, including the "Why it exists" column.
-4. **Part 1 results**: one row per step, with `main` and PR side by side.
+Required sections, in this order:
 
-   | # | Step | Rules | main: HTTP / s / peak heap MB | PR: HTTP / s / peak heap MB | Restart? |
-   |---|---|---|---|---|---|
+1. **Title** with the scope, e.g. "Rule bulk actions on 1 GB ECH: `main` vs PR #312706".
+2. **Setup**: one short paragraph, plus a table of both stacks (deployment name, Kibana build SHA linked to its commit). Say what the PR changes, how rules are seeded and selected, the pause between steps, and the run window (the first and last rows of `windows.tsv`). Define each memory column (start, peak, after, RSS) as in § 6, including that "after" isn't reachable heap.
+3. **TL/DR**: two or three sentences. Did every step pass, the peak heap range against the limit, `main` vs PR at 2,500 rules (heap and time), and any red flag.
+4. **Part 1 results**: one table per stack (`main`, then PR), then a side-by-side table. Link each step name to the action's handler in `route.ts` (`…/rule_management/api/rules/bulk_actions/route.ts#L<from>-L<to>`) at that stack's commit.
 
-5. **Part 2 results**: PR only, one row per step, with the same columns minus `main`.
-6. **Verdict**, one line each:
-   - No regression? PR vs `main` wall time and peak heap for P1–P3 and P6.
-   - Limit change confirmed? Did P4/P5 fail on `main` and pass on the PR?
+   | # | Step | Rules | HTTP | Time (s) | Start (MB) | Peak (MB) | Δ Peak | After (MB) | Δ After | RSS peak (MB) |
+   |---|------|------:|---|------:|------:|------:|------:|------:|------:|------:|
+
+   | # | Step | Rules | Time `main` → PR (s) | Peak `main` → PR (MB) | RSS peak `main` → PR (MB) |
+   |---|------|------:|---|---|---|
+
+   Bold anything notable (a failure, a restart, a clear win or loss). If `main` restarted, add a short paragraph: when `/api/status` went down and came back, and the heap and RSS just before.
+5. **Part 1 chart**: `![Part 1 heap and RSS](./heap_part1.png)`.
+6. **Part 2 results**: PR only, same columns as the per-stack table, one row per step, then `![Part 2 heap and RSS](./heap_part2.png)`.
+7. **Notes**: what the Δ columns are relative to and when Start is inflated; how heap after and time scale with size; restarts (which step, which stack); timeouts at ~120 s; anything retried; how RSS compared with 1,024 MB. Name the raw files (`apm_steps.tsv`, `apm_heap.tsv`, `steps.tsv`, `windows.tsv`, `logs/`).
+8. **Takeaways**, numbered, one or two lines each:
    - Where's the limit? The largest size per action that passed on 1 GB, and the first failure, if any.
-   - Heap: did anything in "What to look for in heap" show up? Name the step and the numbers. "None" is a valid answer.
-7. **Notes**: restarts (which step, which stack), timeouts at ~120 s, anything that needed a retry. Peak heap is accurate to ±5 s (one sample).
+   - Does peak heap grow with size? Highest peak and its margin to the limit.
+   - Is anything retained? Heap after across steps.
+   - RSS against 1,024 MB.
+   - No regression? PR vs `main` time and peak heap for P1–P3 and P6.
+   - Limit change confirmed? Did P4/P5 fail on `main` and pass on the PR?
 
-Pull the numbers:
-
-```bash
-column -t -s $'\t' "$RESULTS/steps.tsv"
-```
-
-Don't commit raw run folders. To check results in, copy only what the user asks for (usually `SUMMARY.md`) to `$BENCH_ROOT/published/<same-stamp>/`. Never publish `env.*.sh`, passwords or `logs/`.
+Don't commit raw run folders. To check results in, copy only what the user asks for (usually `SUMMARY.md` and the charts) to `$BENCH_ROOT/published/<same-stamp>/`. Never publish `env.*.sh`, passwords or `logs/`.
 
 ---
 
-## 8. Checklist
+## 9. Checklist
 
-- [ ] Told the user what's needed (Vault/Cloud auth, plan with 25 MiB import); APM optional
+- [ ] Told the user what's needed (Vault/Cloud auth, plan with 25 MiB import and APM at 500 ms, `~/config/apm.creds`)
 - [ ] User confirmed both image SHAs (main snapshot + PR head)
 - [ ] Both deployments fresh (≤ 2,500 rules), UP via `check_instances.sh`
 - [ ] `env.main.sh`, `env.pr.sh`, `env.both.sh` written in `$RESULTS` (not committed)
-- [ ] Scripts written from this guide (§ 1), `bash -n` OK
+- [ ] Scripts written from this guide (§ 1), `bash -n` and `py_compile` OK
 - [ ] Fixtures generated (§ 2): four parts, ~21 MiB each
-- [ ] Optional: local dry run passed (§ 6)
-- [ ] Launched via keep-alive terminal; `DONE.txt` present
+- [ ] `APM_ENV_MAIN` / `APM_ENV_PR` set, and `apm_heap.py --check` shows ~0.5 s on both (§ 6)
+- [ ] Optional: local dry run passed (§ 7)
+- [ ] Launched as a background command; `DONE.txt` present
+- [ ] `apm_heap.py` and `plot_heap.py` run (§ 6)
 - [ ] `SUMMARY.md` written; published only if asked
 
 ---
@@ -662,5 +897,7 @@ Don't commit raw run folders. To check results in, copy only what the user asks 
 | Reuse one edit tag across levels | New tag per level, or rules are skipped as "not modified" |
 | Leave thousands of rules enabled | Disable straight after each enable |
 | Read a curl error at ~120 s as OOM | Check `restarted` in `steps.tsv`; no restart = socket timeout |
-| `nohup … &` from a one-shot agent shell | Keep-alive background command (`block_until_ms: 0`) |
+| `nohup … &` from a one-shot agent shell | Keep-alive background command (Cursor `block_until_ms: 0`, Claude Code `run_in_background`) |
+| Report heap or RSS from `/api/status` | Use APM at 500 ms (§ 6); `/api/status` is for restarts only |
+| Pull APM right after `DONE.txt` | Wait ~1 minute so the last samples are indexed |
 | Commit `env.*.sh`, passwords, logs or fixtures | Keep them local |
