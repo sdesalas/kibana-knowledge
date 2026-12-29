@@ -33,20 +33,23 @@ Expect ~15 minutes for Part 1 and ~45–65 minutes for Part 2 on ECH (seeding a 
 | `enable` / `disable` | 1,000 (alerting rejects more ids in one call) | 10,000 (alerting gets ≤ 1,000 per batch) |
 | `edit` | 2,000 | 10,000 |
 
-All actions select rules with a `query`. Requests with `ids` are capped at 1,000 ids for every action, so they can't test these sizes. `duplicate`, `export`, `run` and `fill_gaps` are left out: their limits didn't change, and `duplicate` grows the rule set, which makes the `main` side crash on cleanup.
+All actions select rules with a `query`. Requests with `ids` are capped at 1,000 ids for every action, so they can't test these sizes. `duplicate`, `export` and `run` are left out: their limits didn't change, and `duplicate` grows the rule set, which makes the `main` side crash on cleanup. `fill_gaps` is left out too: with a 100-rule gap fill in Part 1, `main` restarted on the steps that followed it, so they no longer compared like for like.
 
 ### Part 1 — like-for-like at 2,500 rules (both stacks)
 
-2,500 is below where `main` runs out of heap (~4,000), so both stacks survive and can be compared. Each step sticks to `main`'s caps, except P4 and P5, which deliberately go over them to record the limit change.
+2,500 is below where `main` runs out of heap on delete (~4,000), so both stacks survive and can be compared. Every step stays within `main`'s caps (1,000 for enable and disable, 2,000 for edit), and both stacks act on rules in the same state, so time and heap compare like for like.
+
+Rule state matters most for delete. A rule imported disabled and never enabled has no API key and no scheduled task. Enabling it creates both, and disabling keeps both. Deleting a rule that has them also marks the key for invalidation, removes the task and reads it to untrack alerts, which a never-enabled rule skips. P4 deletes a realistic mix: 1,000 rules that were enabled, and 1,500 that never ran. P5 deletes the same 2,500 rules re-imported fresh, so P4 minus P5 is the cost of rule state.
 
 | # | Step | Rules | Why it exists |
 |---|---|---|---|
-| P1 | Enable (`tags:sub-1k`) | 1,000 | Largest enable `main` accepts. Compares enable speed and heap. |
-| P2 | Disable (`tags:sub-1k`) | 1,000 | Same for disable. Also puts P1's rules back to disabled. |
-| P3 | Edit `add_tags: ["bench-2k"]` (`tags:sub-2k`) | 2,000 | Largest edit `main` accepts. Compares edit speed and heap. |
-| P4 | Enable all | 2,500 | Over `main`'s enable cap. Expect `main` to fail and the PR to succeed. |
-| P5 | Disable all | 2,500 | Same for disable, and leaves every rule disabled. |
-| P6 | Delete all | 2,500 | Headline comparison: the issue's action at a size `main` survives. |
+| – | Import part 1, disabled, then wait 30 s | 2,500 | Untimed. The first 1,000 rules are tagged `sub-1k`, the first 2,000 `sub-2k`. |
+| P1 | Enable (`tags:sub-1k`) | 1,000 | Largest enable `main` accepts. Compares enable speed and heap. Creates an API key and task per rule. |
+| P2 | Disable (`tags:sub-1k`) | 1,000 | Compares disable speed and heap. The rules keep their keys and tasks. |
+| P3 | Edit `add_tags: ["bench-2k"]` (`tags:sub-2k`) | 2,000 | Largest edit `main` accepts. Compares edit speed and heap. Editing disabled rules creates no keys. |
+| P4 | Delete all | 2,500 | Mixed state: 1,000 rules with keys and tasks, 1,500 never enabled. Closest to production. |
+| – | Re-import part 1, disabled, then wait 30 s | 2,500 | Untimed. The same 2,500 rules, fresh: no keys or tasks. An import leaves heap and RSS ~150 MB higher for a while, so the wait keeps P5 from starting on top of it. |
+| P5 | Delete all | 2,500 | Delete of never-enabled rules only. The cheapest delete, and the baseline for P4. |
 
 ### Part 2 — limits (PR stack only)
 
@@ -92,11 +95,12 @@ A curl error such as `Empty reply from server` at ~120 s, with no restart, is Ki
 |---|---|---|
 | P1, P2 (1,000) | Same heap and time on both | A single batch. The PR only adds an ids-only search. |
 | P3 (2,000) | PR the same or a bit lower | `main` holds all 2,000 full rules. The PR holds 1,000 at a time. |
-| P4 (2,500) | `main` returns 400 within ~2 s. PR passes. | `main` rejects an enable of more than 1,000 rules up front. |
-| P5 (2,500) | `main` fails, and on 1 GB it may restart Kibana. PR passes. | Disable isn't rejected up front on `main`: it runs for ~20 s first. A restart here is a result, not a broken bench. |
-| P6 (2,500) | PR peak heap the same or lower. PR may be slower. | `main` keeps the full fetch and the deleted rules (~13–15 KB per rule each). The PR deletes in three batches of fetch-then-delete instead of one call. |
+| P4 (2,500) | Same time on both, and the slowest delete in Part 1 | Same calls as P5, plus a key, a task and alert untracking for 1,000 rules. |
+| P5 (2,500) | Same time on both, ~17 s. PR peak heap the same or lower. | Both make one alerting delete call per 1,000 rules: `main` already chunks deletes by 1,000. The PR fetches each batch by id, adding well under 1 s. |
 
-At 2,500 rules, the per-batch spike (~150–250 MB) is similar on both stacks and can hide the difference. A PR that matches `main` at P6 is still a pass. A PR clearly **higher** than `main` on any step is a red flag.
+At 2,500 rules, the per-batch spike (~150–250 MB) is similar on both stacks and can hide the difference. A PR that matches `main` is a pass. A PR clearly **slower or higher** than `main` on any step is a red flag.
+
+`main` can't run actions over its caps in Part 1: an `enable` of more than 1,000 rules returns 400, and a `disable` of more than 1,000 isn't rejected but has restarted a 1 GB Kibana. Neither belongs in a like-for-like comparison, so Part 1 doesn't send them.
 
 **Expected, Part 2 (PR only):**
 
@@ -277,16 +281,16 @@ bash -n "$RESULTS/run_bench.sh" && bash -n "$RESULTS/sample_status.sh" \
 
 Import matches on `rule_id`, so importing the same file twice overwrites instead of adding. To climb from 2,500 to 10,000 without wiping, each part needs its own rule ids:
 
-| File | Adds | Total after import |
-|---|---|---|
-| `2500disabled-rules.part1.ndjson` | 2,500 | 2,500 |
-| `2500disabled-rules.part2.ndjson` | 2,500 | 5,000 |
-| `2500disabled-rules.part3.ndjson` | 2,500 | 7,500 |
-| `2500disabled-rules.part4.ndjson` | 2,500 | 10,000 |
+| File | Used by | Adds | Total after import |
+|---|---|---|---|
+| `2500disabled-rules.part1.ndjson` | Parts 1 and 2 | 2,500 | 2,500 |
+| `2500disabled-rules.part2.ndjson` | Part 2 | 2,500 | 5,000 |
+| `2500disabled-rules.part3.ndjson` | Part 2 | 2,500 | 7,500 |
+| `2500disabled-rules.part4.ndjson` | Part 2 | 2,500 | 10,000 |
 
 Each part cycles through `1000disabled-rules.ndjson` and rewrites `rule_id` (`bench-p<part>-<n>`) and `name`, forces `enabled: false`, and drops the saved-object `id`. Part 1 also tags its first 1,000 rules `sub-1k` and its first 2,000 `sub-2k`, so Part 1's steps can stay inside `main`'s caps.
 
-Write `$RESULTS/gen_rule_parts.py`, then run it once. It's skipped if the parts already exist.
+Write `$RESULTS/gen_rule_parts.py`, then run it once. It's skipped if the files already exist.
 
 ```python
 #!/usr/bin/env python3
@@ -399,6 +403,7 @@ Knobs (environment variables):
 | `RUN_PARTS` | `1 2` | Which parts to run |
 | `SEED_SPLIT` | `1` | Import each 2,500-rule part in N chunks. Use `2` when the import limit is below ~22 MB (local dev default is 10–20 MiB) |
 | `COOLDOWN` | `30` | Seconds to wait after each step. Heap settles, and § 6 reads "heap after" 15–28 s after the step ends, before the next step starts |
+| `SEED_PAUSE` | `30` | Seconds to wait after each rule import, so heap and RSS settle before the next timed step |
 
 Only steps are timed. Seeds and wipes are logged but not timed. After each step the driver speaks the result for each stack (HTTP code and seconds) through `skills/notify-when-done/scripts/notify.sh` in the knowledge base, if it exists, and logs it to `driver.log` either way.
 
@@ -417,6 +422,7 @@ ENV_PR="$(cd "$RESULTS" && realpath "${ENV_PR:-env.pr.sh}")"
 RUN_PARTS="${RUN_PARTS:-1 2}"
 SEED_SPLIT="${SEED_SPLIT:-1}"
 COOLDOWN="${COOLDOWN:-30}"
+SEED_PAUSE="${SEED_PAUSE:-30}"
 cd "$SCRIPTS"
 
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$RESULTS/driver.log"; }
@@ -439,7 +445,7 @@ for line in open(path):
 PY
 }
 
-# step <id> <env file> <notes> VAR=value... → one timed parallel_bulk_action.sh run
+# [PAUSE=<secs>] step <id> <env file> <notes> VAR=value... → one timed parallel_bulk_action.sh run
 step() {
   local id="$1" env="$2" notes="$3" from to
   shift 3
@@ -452,14 +458,14 @@ step() {
   record "$id" "$logfile"
   log "END $id  $(grep -hE '<- HTTP|curl' "$logfile" | cut -c1-160 | tr '\n' ' ')"
   notify "$id done. $(awk -F'\t' -v s="$id" '$1 == s { stack = ($2 ~ /^main/) ? "main" : "PR"; printf "%s %s in %s seconds. ", stack, $3, $4 }' "$RESULTS/timings.tsv")"
-  sleep "$COOLDOWN"
+  sleep "${PAUSE:-$COOLDOWN}"
 }
 
-# seed <part> <env file> → import 2500disabled-rules.part<part>.ndjson on top (DELETE=0), untimed
+# seed <fixture file name in $DATA> <env file> → import on top (DELETE=0), untimed
 seed() {
-  local part="$1" env="$2" file="$DATA/2500disabled-rules.part$1.ndjson" tmp lines chunk
-  local logfile="$RESULTS/logs/seed-part$part-$(date -u +%H%M%S).log"
-  log "SEED part$part → $(basename "$env") (chunks=$SEED_SPLIT)"
+  local name="$1" env="$2" file="$DATA/$1" tmp lines chunk
+  local logfile="$RESULTS/logs/seed-${name%.ndjson}-$(date -u +%H%M%S).log"
+  log "SEED $name → $(basename "$env") (chunks=$SEED_SPLIT)"
   tmp="$(mktemp -d -t kbn_seed_XXXX)"
   lines="$(wc -l <"$file")"
   split -l $(( (lines + SEED_SPLIT - 1) / SEED_SPLIT )) "$file" "$tmp/chunk."
@@ -469,8 +475,8 @@ seed() {
       >>"$logfile" 2>&1
   done
   rm -rf "$tmp"
-  log "SEED part$part done: $(grep -hE '<- HTTP' "$logfile" | cut -c1-160 | tr '\n' ' ')"
-  sleep 5
+  log "SEED $name done: $(grep -hE '<- HTTP' "$logfile" | cut -c1-160 | tr '\n' ' ')"
+  sleep "$SEED_PAUSE"
 }
 
 wipe() {
@@ -529,31 +535,30 @@ PARALLEL_ENV_FILE="$ENV_BOTH" ./check_instances.sh 2>&1 | tee -a "$RESULTS/drive
 if [[ " $RUN_PARTS " == *" 1 "* ]]; then
   notify "Starting Part 1, main versus PR at 2,500 rules."
   wipe "$ENV_BOTH"
-  seed 1 "$ENV_BOTH"
+  seed 2500disabled-rules.part1.ndjson "$ENV_BOTH"
   step P1 "$ENV_BOTH" "enable 1,000 (tags:sub-1k)" ACTION=enable 'QUERY=alert.attributes.tags:"sub-1k"'
   step P2 "$ENV_BOTH" "disable 1,000 (tags:sub-1k)" ACTION=disable 'QUERY=alert.attributes.tags:"sub-1k"'
   step P3 "$ENV_BOTH" "edit add_tags bench-2k, 2,000 (tags:sub-2k)" ACTION=edit \
     'QUERY=alert.attributes.tags:"sub-2k"' 'EDIT_BODY=[{"type":"add_tags","value":["bench-2k"]}]'
-  step P4 "$ENV_BOTH" "enable all 2,500 (over main's cap)" ACTION=enable
-  step P5 "$ENV_BOTH" "disable all 2,500 (over main's cap)" ACTION=disable
-  step P6 "$ENV_BOTH" "delete all 2,500" ACTION=delete
+  step P4 "$ENV_BOTH" "delete all 2,500, 1,000 previously enabled" ACTION=delete
+  seed 2500disabled-rules.part1.ndjson "$ENV_BOTH"
+  step P5 "$ENV_BOTH" "delete all 2,500, never enabled" ACTION=delete
 fi
 
 if [[ " $RUN_PARTS " == *" 2 "* ]]; then
   notify "Starting Part 2, PR limits from 5,000 to 10,000 rules."
   wipe "$ENV_PR"
-  seed 1 "$ENV_PR"
-  seed 2 "$ENV_PR"
+  for part in 1 2; do seed "2500disabled-rules.part$part.ndjson" "$ENV_PR"; done
   step L5-1 "$ENV_PR" "enable all 5,000" ACTION=enable
   step L5-2 "$ENV_PR" "disable all 5,000" ACTION=disable
   step L5-3 "$ENV_PR" "edit add_tags bench-5k, 5,000" ACTION=edit 'EDIT_BODY=[{"type":"add_tags","value":["bench-5k"]}]'
   step L5-4 "$ENV_PR" "delete all 5,000" ACTION=delete
-  for part in 1 2 3; do seed "$part" "$ENV_PR"; done
+  for part in 1 2 3; do seed "2500disabled-rules.part$part.ndjson" "$ENV_PR"; done
   step L7-1 "$ENV_PR" "enable all 7,500" ACTION=enable
   step L7-2 "$ENV_PR" "disable all 7,500" ACTION=disable
   step L7-3 "$ENV_PR" "edit add_tags bench-7.5k, 7,500" ACTION=edit 'EDIT_BODY=[{"type":"add_tags","value":["bench-7.5k"]}]'
   step L7-4 "$ENV_PR" "delete all 7,500" ACTION=delete
-  for part in 1 2 3 4; do seed "$part" "$ENV_PR"; done
+  for part in 1 2 3 4; do seed "2500disabled-rules.part$part.ndjson" "$ENV_PR"; done
   step L10-1 "$ENV_PR" "enable all 10,000" ACTION=enable
   step L10-2 "$ENV_PR" "disable all 10,000" ACTION=disable
   step L10-3 "$ENV_PR" "edit dry run add_tags, 10,000" ACTION=edit DRY_RUN=true 'EDIT_BODY=[{"type":"add_tags","value":["bench-10k"]}]'
@@ -594,7 +599,7 @@ cd "$RESULTS" && ./run_bench.sh 2>&1 | tee ./run.out
 
 A hung step is left to finish; never kill it. Done when `DONE.txt` exists and the process exits 0. Then pull the memory numbers (§ 6).
 
-Order matters on ECH: Part 1 first (both stacks), then Part 2 (PR only). If `main` restarts during Part 1, the driver carries on: Part 2 only touches the PR. Note the restart in `SUMMARY.md`; it's a result too.
+Order matters on ECH: Part 1 first (both stacks), then Part 2 (PR only). Part 1 stays within `main`'s caps, so neither stack should restart. If one does, the driver carries on: Part 2 only touches the PR. Note the restart in `SUMMARY.md`; it's a result too. To run Part 1 alone, launch with `RUN_PARTS=1`.
 
 ---
 
@@ -864,8 +869,8 @@ Required sections, in this order:
    - Does peak heap grow with size? Highest peak and its margin to the limit.
    - Is anything retained? Heap after across steps.
    - RSS against 1,024 MB.
-   - No regression? PR vs `main` time and peak heap for P1–P3 and P6.
-   - Limit change confirmed? Did P4/P5 fail on `main` and pass on the PR?
+   - No regression? PR vs `main` time and peak heap for P1–P5.
+   - What does rule state cost on delete? P4 (1,000 previously enabled, 1,500 never enabled) minus P5 (all never enabled), on each stack.
 
 Don't commit raw run folders. To check results in, copy only what the user asks for (usually `SUMMARY.md` and the charts) to `$BENCH_ROOT/published/<same-stamp>/`. Never publish `env.*.sh`, passwords or `logs/`.
 
