@@ -12,6 +12,7 @@
 #
 # Env:
 #   GAPS_PER_RULE   default 3
+#   QUERY           KQL filter for the rules to seed (default "" = all rules)
 #   SPACE_ID        default default
 #   ES_URL          fallback when entry has no ES and KBN is not *.kb.*
 #
@@ -24,6 +25,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${PARALLEL_ENV_FILE:-${SCRIPT_DIR}/.env.sh}"
 GAPS_PER_RULE="${GAPS_PER_RULE:-3}"
+QUERY="${QUERY:-}"
 SPACE_ID="${SPACE_ID:-default}"
 INDEX='.kibana-event-log-ds'
 ES_URL_FALLBACK="${ES_URL:-http://localhost:9206}"
@@ -100,7 +102,10 @@ seed_one() {
   rules_tsv="$(mktemp -t seed_gaps_rules_XXXX)"
   bulk_file="$(mktemp -t seed_gaps_bulk_XXXX)"
 
-  local page=1 per_page=100 total=0
+  local page=1 per_page=100 total=0 filter_param=""
+  if [[ -n "$QUERY" ]]; then
+    filter_param="&filter=$(jq -rn --arg q "$QUERY" '$q | @uri')"
+  fi
   : >"$rules_tsv"
   while true; do
     local chunk http_code
@@ -109,7 +114,7 @@ seed_one() {
       -u "$auth" \
       -H 'kbn-xsrf: true' \
       -H 'elastic-api-version: 2023-10-31' \
-      "${kbn_url}/api/detection_engine/rules/_find?page=${page}&per_page=${per_page}")" \
+      "${kbn_url}/api/detection_engine/rules/_find?page=${page}&per_page=${per_page}${filter_param}")" \
       || { echo "[$label] rules/_find curl failed"; rm -f "$chunk" "$rules_tsv" "$bulk_file"; return 1; }
     if [[ "$http_code" != "200" ]]; then
       echo "[$label] rules/_find HTTP ${http_code}: $(head -c 300 "$chunk")"
@@ -250,7 +255,7 @@ seed_one() {
   echo "[$label] bulk_ok chunks=${chunk_n} gap_count before=${gap_before} after=${gap_after} delta=$((gap_after - gap_before))"
 }
 
-echo "seeding ${#TARGETS[@]} target(s) gaps_per_rule=${GAPS_PER_RULE}"
+echo "seeding ${#TARGETS[@]} target(s) gaps_per_rule=${GAPS_PER_RULE} query=${QUERY:-<all rules>}"
 
 pids=()
 for entry in "${TARGETS[@]}"; do

@@ -5,9 +5,10 @@
 # Targets are loaded from .env.sh (or PARALLEL_ENV_FILE), which must define a
 # TARGETS bash array. Each entry is "AUTH|URL" (auth is "user:password").
 #
-# ACTION (required): enable | disable | delete | edit
+# ACTION (required): enable | disable | delete | edit | fill_gaps
 # For ACTION=edit, EDIT_BODY must be a JSON array of edit ops, e.g.:
 #   EDIT_BODY='[{"type":"add_tags","value":["bench"]}]'
+# For ACTION=fill_gaps, FILL_GAPS_START and FILL_GAPS_END must be ISO dates.
 # Optionally override the full request body with BODY=...
 # Optional: QUERY (default ""), DRY_RUN=true|false (default false)
 # Optional: SELECT=query|ids (default query).
@@ -24,6 +25,7 @@
 #   ACTION=delete SELECT=ids ./parallel_bulk_action.sh
 #   ACTION=disable SELECT=ids IDS_LIMIT=500 ./parallel_bulk_action.sh
 #   ACTION=edit EDIT_BODY='[{"type":"add_tags","value":["bench"]}]' ./parallel_bulk_action.sh
+#   ACTION=fill_gaps FILL_GAPS_START=2026-01-01T00:00:00Z FILL_GAPS_END=2026-01-02T00:00:00Z ./parallel_bulk_action.sh
 #
 set -u
 
@@ -33,6 +35,8 @@ ACTION="${ACTION:-}"
 QUERY="${QUERY:-}"
 DRY_RUN="${DRY_RUN:-false}"
 EDIT_BODY="${EDIT_BODY:-}"
+FILL_GAPS_START="${FILL_GAPS_START:-}"
+FILL_GAPS_END="${FILL_GAPS_END:-}"
 BODY="${BODY:-}"
 SELECT="${SELECT:-query}"
 FIND_PER_PAGE="${FIND_PER_PAGE:-1000}"
@@ -56,9 +60,9 @@ if [[ "${#TARGETS[@]}" -eq 0 ]]; then
 fi
 
 case "$ACTION" in
-  enable|disable|delete|edit) ;;
+  enable|disable|delete|edit|fill_gaps) ;;
   *)
-    echo "ACTION must be enable|disable|delete|edit (got: '${ACTION}')" >&2
+    echo "ACTION must be enable|disable|delete|edit|fill_gaps (got: '${ACTION}')" >&2
     exit 2
     ;;
 esac
@@ -80,21 +84,36 @@ if [[ "$SELECT" == "ids" && -n "$BODY" ]]; then
   exit 2
 fi
 
-if [[ -z "$BODY" && "$SELECT" == "query" ]]; then
-  if [[ "$ACTION" == "edit" && -z "$EDIT_BODY" ]]; then
-    echo "ACTION=edit requires EDIT_BODY (JSON array of edit ops)" >&2
-    exit 2
-  fi
-  BODY="$(
-    ACTION="$ACTION" QUERY="$QUERY" EDIT_BODY="$EDIT_BODY" python3 - <<'PY'
+if [[ -z "$BODY" && "$ACTION" == "edit" && -z "$EDIT_BODY" ]]; then
+  echo "ACTION=edit requires EDIT_BODY (JSON array of edit ops)" >&2
+  exit 2
+fi
+if [[ -z "$BODY" && "$ACTION" == "fill_gaps" && ( -z "$FILL_GAPS_START" || -z "$FILL_GAPS_END" ) ]]; then
+  echo "ACTION=fill_gaps requires FILL_GAPS_START and FILL_GAPS_END (ISO dates)" >&2
+  exit 2
+fi
+
+# build_body <ids file or empty> → full _bulk_action body, selecting rules by ids or by QUERY
+build_body() {
+  ACTION="$ACTION" QUERY="$QUERY" IDS_FILE="${1:-}" EDIT_BODY="$EDIT_BODY" \
+    FILL_GAPS_START="$FILL_GAPS_START" FILL_GAPS_END="$FILL_GAPS_END" python3 - <<'PY'
 import json, os
 action = os.environ["ACTION"]
-body = {"action": action, "query": os.environ.get("QUERY", "")}
+body = {"action": action}
+if os.environ["IDS_FILE"]:
+    body["ids"] = json.load(open(os.environ["IDS_FILE"]))
+else:
+    body["query"] = os.environ["QUERY"]
 if action == "edit":
     body["edit"] = json.loads(os.environ["EDIT_BODY"])
+if action == "fill_gaps":
+    body["fill_gaps"] = {"start_date": os.environ["FILL_GAPS_START"], "end_date": os.environ["FILL_GAPS_END"]}
 print(json.dumps(body, separators=(",", ":")))
 PY
-  )"
+}
+
+if [[ -z "$BODY" && "$SELECT" == "query" ]]; then
+  BODY="$(build_body)"
 fi
 
 BULK_PATH="/api/detection_engine/rules/_bulk_action?dry_run=${DRY_RUN}"
@@ -186,15 +205,7 @@ hit_bulk() {
       rm -f "$ids_file"
       return 1
     fi
-    request_body="$(
-      ACTION="$ACTION" IDS_FILE="$ids_file" EDIT_BODY="$EDIT_BODY" python3 - <<'PY'
-import json, os
-body = {"action": os.environ["ACTION"], "ids": json.load(open(os.environ["IDS_FILE"]))}
-if os.environ["ACTION"] == "edit":
-    body["edit"] = json.loads(os.environ["EDIT_BODY"])
-print(json.dumps(body, separators=(",", ":")))
-PY
-    )"
+    request_body="$(build_body "$ids_file")"
     rm -f "$ids_file"
     echo "[$label] collected ${id_count} ids for ${ACTION}"
   fi
