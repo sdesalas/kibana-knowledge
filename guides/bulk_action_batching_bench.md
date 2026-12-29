@@ -33,23 +33,25 @@ Expect ~15 minutes for Part 1 and ~45–65 minutes for Part 2 on ECH (seeding a 
 | `enable` / `disable` | 1,000 (alerting rejects more ids in one call) | 10,000 (alerting gets ≤ 1,000 per batch) |
 | `edit` | 2,000 | 10,000 |
 
-All actions select rules with a `query`. Requests with `ids` are capped at 1,000 ids for every action, so they can't test these sizes. `duplicate`, `export` and `run` are left out: their limits didn't change, and `duplicate` grows the rule set, which makes the `main` side crash on cleanup. `fill_gaps` is left out too: with a 100-rule gap fill in Part 1, `main` restarted on the steps that followed it, so they no longer compared like for like.
+All actions select rules with a `query`. Requests with `ids` are capped at 1,000 ids for every action, so they can't test these sizes. `duplicate`, `export` and `run` are left out: their limits didn't change, and `duplicate` grows the rule set, which makes the `main` side crash on cleanup. `fill_gaps` runs once, in Part 1, on 100 rules: the UI refuses to fill gaps for more than 100 enabled rules at once.
 
 ### Part 1 — like-for-like at 2,500 rules (both stacks)
 
 2,500 is below where `main` runs out of heap on delete (~4,000), so both stacks survive and can be compared. Every step stays within `main`'s caps (1,000 for enable and disable, 2,000 for edit), and both stacks act on rules in the same state, so time and heap compare like for like.
 
-Rule state matters most for delete. A rule imported disabled and never enabled has no API key and no scheduled task. Enabling it creates both, and disabling keeps both. Deleting a rule that has them also marks the key for invalidation, removes the task and reads it to untrack alerts, which a never-enabled rule skips. P4 deletes a realistic mix: 1,000 rules that were enabled, and 1,500 that never ran. P5 deletes the same 2,500 rules re-imported fresh, so P4 minus P5 is the cost of rule state.
+Rule state matters most for delete. A rule imported disabled and never enabled has no API key and no scheduled task. Enabling it creates both, and disabling keeps both. Deleting a rule that has them also marks the key for invalidation, removes the task and reads it to untrack alerts, which a never-enabled rule skips. A filled gap adds a backfill to the rule, which delete also removes. P5 deletes a realistic mix: 1,000 rules that were enabled (100 of them with gaps filled), and 1,500 that never ran. P6 deletes the same 2,500 rules re-imported fresh, so P5 minus P6 is the cost of rule state.
 
 | # | Step | Rules | Why it exists |
 |---|---|---|---|
-| – | Import part 1, disabled, then wait 30 s | 2,500 | Untimed. The first 1,000 rules are tagged `sub-1k`, the first 2,000 `sub-2k`. |
+| – | Import part 1, disabled, then wait 30 s | 2,500 | Untimed. The first 100 rules are tagged `sub-100`, the first 1,000 `sub-1k`, the first 2,000 `sub-2k`. |
 | P1 | Enable (`tags:sub-1k`) | 1,000 | Largest enable `main` accepts. Compares enable speed and heap. Creates an API key and task per rule. |
-| P2 | Disable (`tags:sub-1k`) | 1,000 | Compares disable speed and heap. The rules keep their keys and tasks. |
-| P3 | Edit `add_tags: ["bench-2k"]` (`tags:sub-2k`) | 2,000 | Largest edit `main` accepts. Compares edit speed and heap. Editing disabled rules creates no keys. |
-| P4 | Delete all | 2,500 | Mixed state: 1,000 rules with keys and tasks, 1,500 never enabled. Closest to production. |
-| – | Re-import part 1, disabled, then wait 30 s | 2,500 | Untimed. The same 2,500 rules, fresh: no keys or tasks. An import leaves heap and RSS ~150 MB higher for a while, so the wait keeps P5 from starting on top of it. |
-| P5 | Delete all | 2,500 | Delete of never-enabled rules only. The cheapest delete, and the baseline for P4. |
+| – | Seed gaps (`tags:sub-100`), `GAPS_PER_RULE=3` | 100 | Untimed. Writes three unfilled 15-minute gaps per rule, ~24 h back, to the event log. |
+| P2 | `fill_gaps` (`tags:sub-100`), now−26 h to now−23 h | 100 | Largest gap fill the UI allows. Compares gap-fill speed and heap. Every rule is enabled and has gaps, so each gets a backfill. Pause is 60 s so the backfills can run before the next step. |
+| P3 | Disable (`tags:sub-1k`) | 1,000 | Compares disable speed and heap. The rules keep their keys and tasks, and 100 keep their backfills. |
+| P4 | Edit `add_tags: ["bench-2k"]` (`tags:sub-2k`) | 2,000 | Largest edit `main` accepts. Compares edit speed and heap. Editing disabled rules creates no keys. |
+| P5 | Delete all | 2,500 | Mixed state: 1,000 rules with keys and tasks (100 with backfills), 1,500 never enabled. Closest to production. |
+| – | Re-import part 1, disabled, then wait 30 s | 2,500 | Untimed. The same 2,500 rules, fresh: no keys, tasks or backfills. An import leaves heap and RSS ~150 MB higher for a while, so the wait keeps P6 from starting on top of it. |
+| P6 | Delete all | 2,500 | Delete of never-enabled rules only. The cheapest delete, and the baseline for P5. |
 
 ### Part 2 — limits (PR stack only)
 
@@ -93,10 +95,11 @@ A curl error such as `Empty reply from server` at ~120 s, with no restart, is Ki
 
 | Step | Expectation | Why |
 |---|---|---|
-| P1, P2 (1,000) | Same heap and time on both | A single batch. The PR only adds an ids-only search. |
-| P3 (2,000) | PR the same or a bit lower | `main` holds all 2,000 full rules. The PR holds 1,000 at a time. |
-| P4 (2,500) | Same time on both, and the slowest delete in Part 1 | Same calls as P5, plus a key, a task and alert untracking for 1,000 rules. |
-| P5 (2,500) | Same time on both, ~17 s. PR peak heap the same or lower. | Both make one alerting delete call per 1,000 rules: `main` already chunks deletes by 1,000. The PR fetches each batch by id, adding well under 1 s. |
+| P1, P3 (1,000) | Same heap and time on both | A single batch. The PR only adds an ids-only search. |
+| P2 (100) | Same heap and time on both, ~10 s | A single batch. Most of the time is one event-log gap search and one backfill schedule per rule, inside alerting (~100 ms per rule). |
+| P4 (2,000) | PR the same or a bit lower | `main` holds all 2,000 full rules. The PR holds 1,000 at a time. |
+| P5 (2,500) | Same time on both, and the slowest delete in Part 1 | Same calls as P6, plus a key, a task and alert untracking for 1,000 rules, and a backfill for 100. |
+| P6 (2,500) | Same time on both, ~17 s. PR peak heap the same or lower. | Both make one alerting delete call per 1,000 rules: `main` already chunks deletes by 1,000. The PR fetches each batch by id, adding well under 1 s. |
 
 At 2,500 rules, the per-batch spike (~150–250 MB) is similar on both stacks and can hide the difference. A PR that matches `main` is a pass. A PR clearly **slower or higher** than `main` on any step is a red flag.
 
@@ -131,7 +134,7 @@ At 2,500 rules, the per-batch spike (~150–250 MB) is similar on both stacks an
 - **Two ECH deployments** on the QAF plan `sdesalas3_security_oom_testing` (1 GB Kibana, `gcp-us-west2`, no autoscaling). One runs a `main` image, the other the PR image. Same plan, same size, so they compare.
 - The plan's Kibana `user_settings_yaml` must include `xpack.siem.maxRuleImportPayloadBytes: 26214400` (25 MiB). A 2,500-rule fixture is ~21 MB. Without it, seeding fails.
 - **APM at 500 ms (required for memory).** The plan's Kibana `user_settings_yaml` must point Kibana's APM agent at a live monitoring cluster, with `elastic.apm.metricsInterval: 500ms`. Each deployment must report a different `service.environment` (set by `elastic.apm.environment`). `~/config/apm.creds` holds the monitoring cluster's Elasticsearch URL and credentials as `APM_ES_URL=…`, `APM_ES_USER=…` and `APM_ES_PASSWORD=…`. Without APM the only memory data is `/api/status`, which Kibana refreshes every 5 s, and that misses most peaks.
-- Vault OIDC + `~/.elastic/cloud.json` are the user's job. Never invent Cloud API keys or passwords.
+- Vault OIDC + `~/.elastic/cloud.json` are the user's job. Avoid handling Cloud API keys or passwords, other than for ephemeral environments used during testing.
 - Start from **fresh** deployments, or ones with ≤ 2,500 rules. The pre-wipe deletes every rule, and on `main` that alone OOMs above ~4,000.
 
 Suggested line to the user before creating anything:
@@ -155,7 +158,7 @@ BENCH_ROOT="$GUIDE_DIR/../benchmarks"              # run output (local only, not
 
 | What | Where |
 |---|---|
-| Existing drivers (used unchanged) | `$SCRIPTS/parallel_import_rules.sh`, `$SCRIPTS/parallel_bulk_action.sh`, `$SCRIPTS/check_instances.sh` |
+| Existing drivers (used unchanged) | `$SCRIPTS/parallel_import_rules.sh`, `$SCRIPTS/parallel_bulk_action.sh`, `$SCRIPTS/parallel_seed_gaps.sh`, `$SCRIPTS/check_instances.sh` |
 | Source fixture | `$DATA/1000disabled-rules.ndjson` (1,000 disabled rules) |
 | Generated fixtures (§ 2) | `$DATA/2500disabled-rules.part{1..4}.ndjson` |
 | Run output | `$BENCH_ROOT/<UTC>.bulk-batching-<shortsha>/` |
@@ -164,7 +167,8 @@ BENCH_ROOT="$GUIDE_DIR/../benchmarks"              # run output (local only, not
 The existing drivers read `TARGETS` from `PARALLEL_ENV_FILE`. Each entry is `"user:password|https://kibana-url"`; several entries run in parallel.
 
 - `parallel_import_rules.sh`: `IMPORT_FILE=<ndjson>`; `DELETE=0` imports on top (`DELETE=1` deletes all rules first). Import uses `overwrite=true`.
-- `parallel_bulk_action.sh`: `ACTION=enable|disable|delete|edit`; `QUERY=<KQL>` (default `""` = all rules); `EDIT_BODY=<json array>` for edit; `DRY_RUN=true|false`. Prints `[label] <- HTTP <code> in <secs>s | <first 120 chars of body>` per target.
+- `parallel_bulk_action.sh`: `ACTION=enable|disable|delete|edit|fill_gaps`; `QUERY=<KQL>` (default `""` = all rules); `EDIT_BODY=<json array>` for edit; `FILL_GAPS_START` and `FILL_GAPS_END` (ISO dates) for `fill_gaps`; `DRY_RUN=true|false`. Prints `[label] <- HTTP <code> in <secs>s | <first 120 chars of body>` per target.
+- `parallel_seed_gaps.sh`: `GAPS_PER_RULE=<n>` (default 3). Writes `n` unfilled 15-minute gaps per rule, 24 h back and 10 minutes apart, straight to `.kibana-event-log-ds` on the matching Elasticsearch (the Kibana URL with `.kb.` replaced by `.es.`). `QUERY=<KQL>` limits seeding to the matching rules (default: every rule in the space).
 
 ---
 
@@ -288,7 +292,7 @@ Import matches on `rule_id`, so importing the same file twice overwrites instead
 | `2500disabled-rules.part3.ndjson` | Part 2 | 2,500 | 7,500 |
 | `2500disabled-rules.part4.ndjson` | Part 2 | 2,500 | 10,000 |
 
-Each part cycles through `1000disabled-rules.ndjson` and rewrites `rule_id` (`bench-p<part>-<n>`) and `name`, forces `enabled: false`, and drops the saved-object `id`. Part 1 also tags its first 1,000 rules `sub-1k` and its first 2,000 `sub-2k`, so Part 1's steps can stay inside `main`'s caps.
+Each part cycles through `1000disabled-rules.ndjson` and rewrites `rule_id` (`bench-p<part>-<n>`) and `name`, forces `enabled: false`, and drops the saved-object `id`. Part 1 also tags its first 100 rules `sub-100`, its first 1,000 `sub-1k` and its first 2,000 `sub-2k`, so Part 1's steps can stay inside `main`'s caps.
 
 Write `$RESULTS/gen_rule_parts.py`, then run it once. It's skipped if the files already exist.
 
@@ -303,7 +307,7 @@ data = os.environ["DATA"]
 src = os.environ.get("SRC", os.path.join(data, "1000disabled-rules.ndjson"))
 size = int(os.environ.get("SIZE", "2500"))
 parts = int(os.environ.get("PARTS", "4"))
-subsets = {"sub-1k": 1000, "sub-2k": 2000}
+subsets = {"sub-100": 100, "sub-1k": 1000, "sub-2k": 2000}
 
 rules = [json.loads(line) for line in open(src) if line.strip()]
 rules = [rule for rule in rules if "rule_id" in rule]
@@ -402,8 +406,9 @@ Knobs (environment variables):
 | `ENV_PR` | `env.pr.sh` | Target for Part 2 (PR only). Relative paths resolve from `$RESULTS` |
 | `RUN_PARTS` | `1 2` | Which parts to run |
 | `SEED_SPLIT` | `1` | Import each 2,500-rule part in N chunks. Use `2` when the import limit is below ~22 MB (local dev default is 10–20 MiB) |
-| `COOLDOWN` | `30` | Seconds to wait after each step. Heap settles, and § 6 reads "heap after" 15–28 s after the step ends, before the next step starts |
+| `COOLDOWN` | `30` | Seconds to wait after each step. Heap settles, and § 6 reads "heap after" 15–28 s after the step ends, before the next step starts. P2 (`fill_gaps`) waits twice as long |
 | `SEED_PAUSE` | `30` | Seconds to wait after each rule import, so heap and RSS settle before the next timed step |
+| `GAPS_PER_RULE` | `3` | Gaps seeded per `sub-100` rule before P2 |
 
 Only steps are timed. Seeds and wipes are logged but not timed. After each step the driver speaks the result for each stack (HTTP code and seconds) through `skills/notify-when-done/scripts/notify.sh` in the knowledge base, if it exists, and logs it to `driver.log` either way.
 
@@ -423,6 +428,7 @@ RUN_PARTS="${RUN_PARTS:-1 2}"
 SEED_SPLIT="${SEED_SPLIT:-1}"
 COOLDOWN="${COOLDOWN:-30}"
 SEED_PAUSE="${SEED_PAUSE:-30}"
+GAPS_PER_RULE="${GAPS_PER_RULE:-3}"
 cd "$SCRIPTS"
 
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$RESULTS/driver.log"; }
@@ -478,6 +484,17 @@ seed() {
   log "SEED $name done: $(grep -hE '<- HTTP' "$logfile" | cut -c1-160 | tr '\n' ' ')"
   sleep "$SEED_PAUSE"
 }
+
+# seed_gaps <env file> <KQL> → GAPS_PER_RULE unfilled gaps per matching rule in the event log, untimed
+seed_gaps() {
+  local logfile="$RESULTS/logs/seed-gaps-$(date -u +%H%M%S).log"
+  log "SEED gaps ($GAPS_PER_RULE per rule, $2) → $(basename "$1")"
+  PARALLEL_ENV_FILE="$1" GAPS_PER_RULE="$GAPS_PER_RULE" QUERY="$2" ./parallel_seed_gaps.sh >"$logfile" 2>&1
+  log "SEED gaps done: $(grep -hE 'bulk_ok|HTTP|failed|no rules' "$logfile" | cut -c1-160 | tr '\n' ' ')"
+  sleep 5
+}
+
+hours_ago() { date -u -v-"$1"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "-$1 hours" +%Y-%m-%dT%H:%M:%SZ; }
 
 wipe() {
   log "WIPE all rules → $(basename "$1")"
@@ -537,12 +554,15 @@ if [[ " $RUN_PARTS " == *" 1 "* ]]; then
   wipe "$ENV_BOTH"
   seed 2500disabled-rules.part1.ndjson "$ENV_BOTH"
   step P1 "$ENV_BOTH" "enable 1,000 (tags:sub-1k)" ACTION=enable 'QUERY=alert.attributes.tags:"sub-1k"'
-  step P2 "$ENV_BOTH" "disable 1,000 (tags:sub-1k)" ACTION=disable 'QUERY=alert.attributes.tags:"sub-1k"'
-  step P3 "$ENV_BOTH" "edit add_tags bench-2k, 2,000 (tags:sub-2k)" ACTION=edit \
+  seed_gaps "$ENV_BOTH" 'alert.attributes.tags:"sub-100"'
+  PAUSE=$((COOLDOWN * 2)) step P2 "$ENV_BOTH" "fill_gaps 100 (tags:sub-100)" ACTION=fill_gaps \
+    'QUERY=alert.attributes.tags:"sub-100"' "FILL_GAPS_START=$(hours_ago 26)" "FILL_GAPS_END=$(hours_ago 23)"
+  step P3 "$ENV_BOTH" "disable 1,000 (tags:sub-1k)" ACTION=disable 'QUERY=alert.attributes.tags:"sub-1k"'
+  step P4 "$ENV_BOTH" "edit add_tags bench-2k, 2,000 (tags:sub-2k)" ACTION=edit \
     'QUERY=alert.attributes.tags:"sub-2k"' 'EDIT_BODY=[{"type":"add_tags","value":["bench-2k"]}]'
-  step P4 "$ENV_BOTH" "delete all 2,500, 1,000 previously enabled" ACTION=delete
+  step P5 "$ENV_BOTH" "delete all 2,500, 1,000 previously enabled, 100 with backfills" ACTION=delete
   seed 2500disabled-rules.part1.ndjson "$ENV_BOTH"
-  step P5 "$ENV_BOTH" "delete all 2,500, never enabled" ACTION=delete
+  step P6 "$ENV_BOTH" "delete all 2,500, never enabled" ACTION=delete
 fi
 
 if [[ " $RUN_PARTS " == *" 2 "* ]]; then
@@ -835,6 +855,7 @@ cd "$RESULTS" && ENV_BOTH=env.local.sh ENV_PR=env.local.sh SEED_SPLIT=2 ./run_be
 
 - Adjust the URL to your local Kibana (include any `server.basePath`, e.g. `/kbn`).
 - `SEED_SPLIT=2` because local `xpack.securitySolution.maxRuleImportPayloadBytes` is usually 10–20 MiB, below one 21 MiB part.
+- Gap seeding writes to Elasticsearch directly. Locally, add the ES URL as a third field of the target (`"elastic:changeme|http://localhost:5604/kbn|http://localhost:9200"`) or set `ES_URL`.
 - Part 1 runs against one target locally, so there's no `main` side to compare with.
 - Expect every step `200` with the step's rule count, and `restarted=no`.
 - There's no APM locally, so skip § 6. `steps.tsv` is enough to catch broken steps.
@@ -869,8 +890,8 @@ Required sections, in this order:
    - Does peak heap grow with size? Highest peak and its margin to the limit.
    - Is anything retained? Heap after across steps.
    - RSS against 1,024 MB.
-   - No regression? PR vs `main` time and peak heap for P1–P5.
-   - What does rule state cost on delete? P4 (1,000 previously enabled, 1,500 never enabled) minus P5 (all never enabled), on each stack.
+   - No regression? PR vs `main` time and peak heap for P1–P6.
+   - What does rule state cost on delete? P5 (1,000 previously enabled, 100 of them with backfills, 1,500 never enabled) minus P6 (all never enabled), on each stack.
 
 Don't commit raw run folders. To check results in, copy only what the user asks for (usually `SUMMARY.md` and the charts) to `$BENCH_ROOT/published/<same-stamp>/`. Never publish `env.*.sh`, passwords or `logs/`.
 
